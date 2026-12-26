@@ -44,7 +44,73 @@ def tensors(state):
     return (state,) if torch.is_tensor(state) else ()
 
 
-def project(program, weight, x):
+def chart(program, x, w, t):
+    if type(t) is int and t == 0:
+        return x.float(), w, None, 0.0
+    require(
+        torch.is_tensor(t) and t.shape == (w.size(1) // 32, 32, 32), "Expected one matrix per block"
+    )
+    t = t.float().contiguous().clone()
+    inv = torch.linalg.inv(t)
+    require(bool(torch.isfinite(inv).all()), "Nonfinite inverse")
+    eye = torch.eye(32, device=w.device)
+    gap = max(float((a @ b - eye).abs().max()) for a, b in ((t, inv), (inv, t)))
+    require(gap <= 1e-4, "Inverse consistency failure")
+    apply = program.ops["block_apply"]
+    return apply(x, t).bfloat16().float(), apply(w, inv.mT), t, gap
+
+
+def trial_check(program, x, w, z, v):
+    """Compare the last map with its identity on a common block-output reference.
+    Re-encode both operands for both trials, independently of final GPTQ."""
+    n = w.size(1) // 32
+    ix = torch.linspace(0, n - 1, min(n, 256), device=w.device).long()
+
+    def blocks(a):
+        return a.reshape(-1, n, 32).transpose(0, 1).index_select(0, ix).double()
+
+    def product(a, b):
+        return a.mT @ b
+
+    def trace(a, b):
+        return (a * b).sum((-2, -1))
+
+    orig = blocks(w)
+    xx = product(orig, orig)
+
+    def loss(inputs, weight):
+        q = mx.strict(weight).bfloat16().float()
+        state = auxiliary(program, inputs, weight, q)
+        trial = blocks(q)
+        qq = product(trial, trial)
+        qx = product(trial, orig)
+        risk = 0.0
+        norm = 0.0
+        for a, b in zip(inputs.split(128), x.split(128), strict=True):
+            decoded = activation_hook(program, state, None, None)(a)
+            u, t = blocks(decoded), blocks(b)
+            ref = trace(xx, product(t, t))
+            risk = risk + ref + trace(qq, product(u, u)) - 2 * trace(qx, product(u, t))
+            norm = norm + ref
+        return risk / norm.clamp_min(torch.finfo(torch.float64).tiny)
+
+    delta = loss(z, v) - loss(x, w)
+    require(bool(torch.isfinite(delta).all()), "Nonfinite map trial")
+    return {
+        "map_blocks": len(ix),
+        "map_violations": int((delta > 0).sum()),
+        "max_map_increase": float(delta.max()),
+    }
+
+
+def auxiliary(program, z, w, q):
+    if "statistics" not in program.funcs:
+        return 0
+    d = w.size(1)
+    return compact(program("statistics", z, w, q.float()), {(d,), (d // 32, 32), (d // 32, 32, 32)})
+
+
+def project(program, weight, x, *, check_map=False):
     """Return the installed W4 matrix and the matching input function, with no BF16 bypass."""
     w = weight.float()
     t = program("transform", x.float(), w) if "transform" in program.funcs else 0
@@ -61,24 +127,15 @@ def project(program, weight, x):
         order = order.clone()
         x = x.index_select(-1, order)
         w = w.index_select(-1, order)
-    if isinstance(t, int) and t == 0:
-        t = None
-        z = x.float()
-    else:
-        require(
-            isinstance(t, torch.Tensor) and t.shape == (w.size(1) // 32, 32, 32),
-            "Expected one transform per block",
-        )
-        t = t.float().clone(memory_format=torch.contiguous_format)
-        inv = torch.linalg.inv(t)
-        require(bool(torch.isfinite(inv).all()), "Nonfinite inverse")
-        require(inv.shape == t.shape, "Wrong inverse shape")
-        identity = torch.eye(32, device=x.device)
-        residual = max(float((a @ b - identity).abs().max()) for a, b in ((t, inv), (inv, t)))
-        require(residual <= 1e-4, "Inverse consistency failure")
-        program.trace["inverse_error"] = residual
-        z = program.ops["block_apply"](x, t).bfloat16().float()
-        w = program.ops["block_apply"](w, inv.mT)
+    prefix = None
+    if isinstance(t, tuple):
+        prefix, t = t
+        x, w, prefix, _ = chart(program, x, w, prefix)
+    z, v, t, gap = chart(program, x, w, t)
+    program.trace["inverse_error"] = gap
+    if check_map and "transform" in program.funcs:
+        program.trace.update(trial_check(program, x, w, z, v))
+    w = v
     require(bool(torch.isfinite(w).all() and torch.isfinite(z).all()), "Nonfinite chart")
     q, c, e = program("reconstruct", z, w)
     require(
@@ -92,25 +149,19 @@ def project(program, weight, x):
     require(bool((c <= 15).all() & (e.int().abs() <= 127).all()), "Out-of-range W4")
     decoded = mx.decode_codes(c.unflatten(-1, (-1, 32)), e).reshape_as(w).bfloat16()
     require(torch.equal(q, decoded) and bool(torch.isfinite(decoded).all()), "Non-lattice W4")
-    d = w.size(1)
-    state = (
-        compact(
-            program("statistics", z, w, decoded.float()), {(d,), (d // 32, 32), (d // 32, 32, 32)}
-        )
-        if "statistics" in program.funcs
-        else 0
-    )
-
-    encode = activation_hook(program, state, t, order)
-    return decoded, encode, (w, z, c, e, t, order, *tensors(state))
+    state = auxiliary(program, z, w, decoded)
+    encode = activation_hook(program, state, t, order, prefix)
+    return decoded, encode, (w, z, c, e, t, order, prefix, *tensors(state))
 
 
-def activation_hook(program, state, t, order):
+def activation_hook(program, state, t, order, prefix=None):
     def view(a):
         shape = a.shape
         a = a.reshape(-1, shape[-1])
         if order is not None:
             a = a.index_select(-1, order)
+        if prefix is not None:
+            a = program.ops["block_apply"](a, prefix).bfloat16()
         if t is not None:
             a = program.ops["block_apply"](a, t).bfloat16()
         return a.reshape(shape)
@@ -130,7 +181,7 @@ def activation_hook(program, state, t, order):
         return clean.reshape(shape).bfloat16()
 
     encode.view = view
-    encode.operands = (state, t, order)
+    encode.operands = (state, t, order, prefix)
     return encode
 
 
@@ -189,7 +240,7 @@ def measure(w, x, q, encode, v, trace, arm="joint"):
 
 
 def diagnostics(program, w, x, role="o_proj"):
-    q, encode, parts = project(program, w, x)
+    q, encode, parts = project(program, w, x, check_map=True)
     return measure(w, x[:256], q, encode, parts[0], program.trace)
 
 
@@ -276,7 +327,7 @@ def install(
             fn.trace.clear()
             before = fn.calls.copy()
             x = raw.pop(name).to(device)
-            q, activate, parts = project(fn, p.weight, x)
+            q, activate, parts = project(fn, p.weight, x, check_map=kind == "P" and key == target)
             if not local or key == target:
                 trace[key] = {k: v - before[k] for k, v in fn.calls.items() if v > before[k]}
                 if "schedule" in fn.funcs:

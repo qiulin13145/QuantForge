@@ -9,6 +9,7 @@ import torch
 from _mxcore.layers import out_hidden
 
 from ..protocol import require
+from .events import paired, points, readout, source
 
 
 def hidden(model, row):
@@ -44,18 +45,22 @@ def samples(model, rows, with_inputs):
     return [torch.cat(v, dim=1) for v in values]
 
 
-def attach(model, program, states):
+def attach(model, program, states, branches):
     """Program-defined token-local maps. Scratch is reset on every forward."""
-    n = len(model.model.layers)
+    n = len(states)
+    stream = {}
     slots = program("slots") if "slots" in program.funcs else 0
     require(type(slots) is int and 0 <= slots <= 8, "Invalid scratch width")
     memory = None
+
+    def stash(mod, args, kw):
+        stream["input"] = source(args, kw)
 
     def register(i):
         def apply(mod, args, kw, result):
             nonlocal memory
             y = out_hidden(result)
-            x = args[0] if args else kw["hidden_states"]
+            x = stream.pop("input") if branches else source(args, kw)
             d = y.size(-1)
             if i == 0:
                 memory = torch.zeros(y.numel() // d, slots, d, device=y.device)
@@ -76,6 +81,8 @@ def attach(model, program, states):
                 "Nonfinite layer output",
             )
             if i + 1 == n:
+                if "read" in program.funcs:
+                    stream["memory"] = memory.contiguous().clone()
                 memory = None
             else:
                 memory = memory.contiguous().clone()
@@ -84,7 +91,13 @@ def attach(model, program, states):
         return apply
 
     for i, layer in enumerate(model.model.layers):
-        layer.register_forward_hook(register(i), with_kwargs=True)
+        if branches:
+            for j, (src, _, dst) in enumerate(points(layer)):
+                src.register_forward_pre_hook(stash, with_kwargs=True)
+                dst.register_forward_hook(register(2 * i + j), with_kwargs=True)
+        else:
+            layer.register_forward_hook(register(i), with_kwargs=True)
+    return stream
 
 
 def evaluate_layers(model, teacher, ids, program, separate):
@@ -97,23 +110,38 @@ def evaluate_layers(model, teacher, ids, program, separate):
     require(len(check) > 0, "Empty diagnostic slice")
     dev = model.device
     collect = "collect" in program.funcs
+    branches = program("events") if "events" in program.funcs else 0
+    require(type(branches) is int and branches in (0, 1), "Invalid graph event type")
+    require(
+        not (branches and collect) and (branches or "sample" not in program.funcs),
+        "Select the corresponding observation type",
+    )
+    if "read" in program.funcs:
+        fit, read_rows = fit[: len(ids) // 2], fit[len(ids) // 2 :]
     model.cpu()
     ref = teacher().to(dev)
     targets = [hidden(ref, row).cpu() for row in check]
     if collect:
         original = samples(ref, fit, False)
-    del ref
+    if "read" in program.funcs:
+        read_targets = [hidden(ref, row).cpu() for row in read_rows]
+    ref.cpu()
     model.to(dev)
     if "layer" in program.funcs:
         n = len(model.model.layers)
-        states = [0] * n
+        states = [0] * (2 * n if branches else n)
+        if "sample" in program.funcs:
+            states = paired(model, ref, fit, program)
         if collect:
             for i, (a, t) in enumerate(zip(samples(model, fit, True), original, strict=True)):
                 x, y = a.float().to(dev).unbind()
                 d = x.shape[1]
                 state = program("collect", x, y, t[0].float().to(dev), i, n)
                 states[i] = compact(state, {(), (1,), (d,), (1, d)})
-        attach(model, program, states)
+        stream = attach(model, program, states, branches)
+        if "read" in program.funcs:
+            readout(model, read_rows, read_targets, program, stream)
+    del ref
     loss = 0.0
     for row, target in zip(check, targets, strict=True):
         pred = hidden(model, row)

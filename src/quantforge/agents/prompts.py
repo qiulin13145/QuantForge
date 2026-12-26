@@ -19,7 +19,7 @@ Optional extensions (absent unless you define them):
 statistics(x,w,q) returns up to four compact calibration tensors ([d], [d/32,32] or
 [d/32,32,32]) passed to activate. q is decoded W4 in FP32. Can change with activate.
 transform(x,w) returns an invertible [d/32,32,32] tensor T or 0 for identity. A tuple (p,T)
-first reindexes both inputs by a permutation of all columns. The host applies x T^T and w T^-1.
+first reindexes both inputs by a permutation of all columns. The host applies x T^T and w T^-1. T may be a pair of successive maps.
 schedule() returns 0 (one calibration capture) or 1 (recapture MLP inputs after attention).
 layer(x,y,memory,state,i,n) runs after each decoder layer. x,y are per-token input and output
 [1,d]. i is a zero-based integer index and n is the layer count. Return (output,memory)
@@ -27,6 +27,16 @@ with unchanged shapes. memory is [k,d], initially zero per token. slots() return
 (default) to 8. collect(x,y,target,i,n) can supply layer state (up to four scalar or
 per-channel tensors) from sampled calibration inputs, unmodified layer outputs and matching
 BF16 outputs [samples,d]. Default state 0. Use layer scope to introduce linked functions.
+Optional events()=1 switches layer to residual-addend events in execution order, i=0..2L-1.
+x is the residual before addition and y the addend. Instead of collect, sample(x,y,target,i,j)
+can summarize a whole window j at this event with the BF16 submodule on the same input.
+Optional read(logits,target,derivatives,j) can summarize output samples of up to 64 positions
+per batch in a disjoint calibration split. derivatives[k] is the readout JVP for scratch row k.
+Optional stride() sets position stride with a rotating offset. Pair read with output(x,memory,state)
+returning a [1,d] token before the final norm. Both sample and read return tensors of up to
+4096 entries. Define pool(values,i) over their stacked returns to produce the corresponding
+state (i=-1 for read, up to four scalars or vectors of length 1..64 or d). Use kl for all
+decoder extensions and introduce coordinated functions under layer scope.
 Only functions you provide run. No other model data or prior algorithm library is accessible.
 Use positional calls, tuples, indexing without slices, numeric constants, + - * / @, powers
 0..4 and ordered comparisons. Assign simple names then return one expression. A flat loop
@@ -65,8 +75,11 @@ Prediction labels lower/same/higher compare the local metric to the parent's, wi
 Metric choices: mse (relative projection error), weight_mse, activation_mse, inverse_error, ridge (inverse_factor only), code_changes, block_violations, max_block_increase, kl (next-token divergence).
 The controlled local slice is fixed. Every control costs one call. Select the smallest subset that,
 together with primary, separates all explanation pairs. Break ties by sorted ID. Empty is valid.
+For transform probes, map_violations or max_map_increase compare the last map against identity
+by re-encoding both operands on up to 256 blocks. Block violations and code changes diagnose A4 only.
 Probe must test a real observable using lt/le/gt/ge, with a finite absolute threshold.
-An inline check reuses measured diagnostics. Separate=true requests another execution on a second slice.
+All inherited edits and structural edits (new functions, changes beyond floating constants,
+index maps, schedules or layer hooks) require separate=true. An inline check reuses measured diagnostics. Separate=true requests another execution on a second slice.
 Budget remaining covers minimum_reserve for a new primary plus selected controls and separate probe. For ADD_DISCRIMINATOR include a new selected control. The controller re-optimizes after exact cache matching."""
 
 CODER = """You implement only the registered scientific change. Do not propose a different algorithm.

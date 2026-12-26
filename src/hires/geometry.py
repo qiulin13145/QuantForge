@@ -87,8 +87,12 @@ def fit(w, x, scoring="frozen"):
         rx = (gram(wb) * ce.mT).sum((-1, -2))
         rw = (gram(qb - wb) * cx.mT).sum((-1, -2))
         eps = (2**-12) * (rx + rw).median(-1, keepdim=True).values
-        v = 0.25 * torch.log2((rx + eps) / (rw + eps))
-        return obj, project(0.5 * (v - v.mean(-1, keepdim=True)))
+        # Undefined ratios do not provide a direction. Preserve identity
+        # for that block, without perturbing any well-defined trial.
+        num, den = rx + eps, rw + eps
+        valid = ((num > 0) & (den > 0)).all(-1, keepdim=True)
+        v = 0.25 * torch.log2(torch.where(valid, num, 1.0) / torch.where(valid, den, 1.0))
+        return obj, torch.where(valid, project(0.5 * (v - v.mean(-1, keepdim=True))), 0.0)
 
     j0, u = trial()
     if scoring == "frozen":

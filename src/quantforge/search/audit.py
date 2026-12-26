@@ -1,5 +1,6 @@
 """Re-run the controller offline with frozen decisions and recorded observations."""
 
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -90,7 +91,14 @@ class Offline(Evaluator):
             raise FailedEvaluation(result["failed"])
         if kind == "G":
             require(
-                set(result) == {"passed"} and type(result["passed"]) is bool, "Invalid gate result"
+                set(result) == {"passed", "candidate", "parent"}
+                and type(result["passed"]) is bool
+                and all(
+                    type(result[k]) in (int, float) and math.isfinite(result[k])
+                    for k in ("parent", "candidate")
+                )
+                and result["passed"] == (result["candidate"] < result["parent"]),
+                "Invalid gate result",
             )
         return result, True
 

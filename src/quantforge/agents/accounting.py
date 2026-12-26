@@ -50,8 +50,10 @@ def timing(root):
     closed = {}
     for x in entries(Path(root) / "sessions.jsonl"):
         if "begin" in x:
+            require(x["begin"] not in starts, "Duplicate session start")
             starts[x["begin"]] = x["utc"]
         else:
+            require(x["end"] in starts and x["end"] not in closed, "Unexpected session completion")
             closed[x["end"]] = x
     return {
         "invocations": len(starts),
@@ -69,11 +71,23 @@ def attempts(root):
     # Pair each durable pre-dispatch record with the corresponding result.
     # A killed process leaves an unresolved attempt, never a free retry.
     pending = {}
+    seen = set()
     for row in entries(Path(root) / "usage.jsonl"):
         if row.get("event") == "begin":
+            require(row["id"] not in seen, "Repeated attempt")
+            seen.add(row["id"])
             pending[row["id"]] = row
         else:
-            pending.pop(row.get("id"), None)
+            if "id" in row:
+                opening = pending.pop(row["id"], None)
+                require(
+                    opening is not None
+                    and all(
+                        opening.get(k) == row.get(k)
+                        for k in ("role", "phase", "attempt", "call", "seed")
+                    ),
+                    "Unmatched attempt completion",
+                )
             yield row
     yield from pending.values()
 

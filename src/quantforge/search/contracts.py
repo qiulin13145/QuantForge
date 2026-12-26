@@ -20,6 +20,7 @@ METRICS = (
     "code_changes",
     "kl",
 )
+MAP_PROBES = ("map_violations", "max_map_increase")
 COMPARATORS = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
 
 
@@ -84,9 +85,18 @@ def bind(source, edits, specification, target):
     )
 
 
-def predicate(probe):
+def predicate(probe, scope):
+    if probe["metric"] in MAP_PROBES:
+        require(scope == "transform", "Map checks require a transform edit")
+    if scope == "transform":
+        require(
+            probe["metric"] not in ("block_violations", "max_block_increase", "code_changes"),
+            "A4 probes cannot certify a map",
+        )
     require(
-        probe["metric"] in METRICS and probe["op"] in COMPARATORS and number(probe["bound"]),
+        probe["metric"] in METRICS + MAP_PROBES
+        and probe["op"] in COMPARATORS
+        and number(probe["bound"]),
         "Invalid probe predicate",
     )
 
@@ -136,7 +146,7 @@ def plan(p, residual):
             site["projection"] in ("gate_proj", "up_proj", "down_proj"),
             "Schedule affects only MLP inputs",
         )
-    predicate(probe)
+    predicate(probe, p["scope"])
     require(
         type(probe["separate"]) is bool and type(p.get("revisit", False)) is bool,
         "Use boolean flags",
@@ -153,6 +163,7 @@ def plan(p, residual):
     else:
         witness(probe["witness"], p["scope"])
     if residual.get("required"):
+        require(probe["separate"], "An inherited edit requires a separate execution probe")
         req = residual["required"]
         require(
             p["site"] == req["site"] and all(probe[k] == req["probe"][k] for k in req["probe"]),
@@ -237,6 +248,24 @@ def compile_packet(proposal, code, parent, residual, cached=None):
             target in edits and edits <= allowed, "Change only registered scope and paired helpers"
         )
         bind(code["source"], edits, proposal["probe"]["witness"], target)
+    if edits:
+        # An altered program structure (as opposed to tuning scalars),
+        # changed routing or a different hook site needs a live check.
+        def structure(body):
+            tree = ast.parse(body)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and type(node.value) is float:
+                    node.value = 0.0
+            return ast.dump(tree)
+
+        if (
+            target in LAYER
+            or target in ("transform", "schedule")
+            or structure(parent) != structure(code["source"])
+        ):
+            require(
+                proposal["probe"]["separate"], "Structural edits need a separate execution probe"
+            )
     if target in LAYER:
         require("layer" in parse(code["source"]), "Missing decoder hook")
     controls = code["controls"]
@@ -333,7 +362,6 @@ def evidence(packet, results, parent, probe_result):
     equivalent = (
         primary.get("behavior", primary["payload"]) == parent.get("behavior", parent["payload"])
         and primary["values"] == parent["values"]
-        and primary["metrics"] == parent["metrics"]
     )
     if not ok:
         allowed = ["UNSAFE"]
@@ -364,7 +392,7 @@ def analysis(a, allowed):
         set(req) == {"site", "probe"} and set(req["probe"]) == {"metric", "op", "bound", "witness"},
         "Register the successor witness and predicate",
     )
-    predicate(req["probe"])
+    predicate(req["probe"], a["scope"])
     witness(req["probe"]["witness"], a["scope"])
     site = req["site"]
     require(

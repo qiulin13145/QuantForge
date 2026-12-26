@@ -147,7 +147,12 @@ class Evaluator:
                 base = self.request(role, kind, parent, ref)
                 if "entry_failure" in base:
                     raise FailedEvaluation("Transfer parent unavailable")
-                result = {"passed": result["score"] < base["score"]}
+                # Private cache only. Search reads just the comparison bit.
+                result = {
+                    "passed": result["score"] < base["score"],
+                    "candidate": result["score"],
+                    "parent": base["score"],
+                }
             canonical(result)
         except (FailedEvaluation, ValueError) as error:
             self.run.finish({"failed": str(error)}, "failed")

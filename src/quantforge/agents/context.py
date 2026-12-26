@@ -28,7 +28,17 @@ def bounded(phase, context, options, *, reserve=0, memory_reserve=0):
     data = dict(context)
     budget = options.get("input_limit", 65536) - reserve
     allowance = options.get("memory_limit", 16384) - memory_reserve
-    keys = ("queue", "recent", "residual", "scores")
+    keys = (
+        "queue",
+        "recent",
+        "residual",
+        "scores",
+        "proposal",
+        "previous",
+        "correction",
+        "matches",
+        "labels",
+    )
     for k in ("queue", "recent"):
         if k in data:
             data[k] = list(data[k])

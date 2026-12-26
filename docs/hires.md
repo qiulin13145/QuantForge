@@ -34,7 +34,7 @@ The CLI and Python builder require an explicit choice. Both modes use the final 
 
 The archived seven-model evaluation implementation uses the **frozen** rule. The **paper** choice implements the one-code trial formula in the algorithm description. They can select different scales and produce different downstream weights. Scores measured with the former cannot be attributed to the latter without a new evaluation. This distinction concerns diagonal trials only.
 
-New checkpoints store both `trial_request` and the resolved `trial`. Loading checks consistency. Older checkpoints may lack the request field. For comparisons, record both fields, the stage and whether the geometry was fixed.
+Blocks with an undefined risk ratio retain identity scaling. New v3 checkpoints require both `trial_request` and the resolved `trial`. Loading checks consistency. Older checkpoints may lack the request field. For comparisons, record both fields, the stage and whether the geometry was fixed.
 
 ## Stage II · Discrete weights and one-code activations
 

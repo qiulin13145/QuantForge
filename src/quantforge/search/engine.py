@@ -144,11 +144,16 @@ class Search:
                 reopen(s, int(k))
         q = queue(s, self.mode)
         remaining = self.cfg["budget"] - self.run.count()
-        if remaining <= 1 + int(self.mode == "production"):
-            q = [x for x in q if x["response"] != "ADD_DISCRIMINATOR"]
-            if not q:
-                reopen(s, s["best"])
-                q = [s["queue"][-1]]
+        minimum = 1 + int(self.mode == "production")
+        q = [
+            x
+            for x in q
+            if remaining
+            >= minimum + int(bool(x["required"])) + int(x["response"] == "ADD_DISCRIMINATOR")
+        ]
+        if not q:
+            reopen(s, s["best"])
+            q = [s["queue"][-1]]
         require(q, "No open residual")
 
         def choose(a):

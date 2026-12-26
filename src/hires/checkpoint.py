@@ -15,7 +15,8 @@ from . import mx
 from .layers import mods
 
 LEGACY = "hires-e2m1-e8m0-b32-v1"
-FORMAT = "hires-e2m1-e8m0-b32-v2"
+V2 = "hires-e2m1-e8m0-b32-v2"
+FORMAT = "hires-e2m1-e8m0-b32-v3"
 
 
 def compress(x):
@@ -138,8 +139,13 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
 
     root = Path(root)
     info = json.loads((root / "hires.json").read_text())
-    if info["format"] not in (FORMAT, LEGACY):
+    if info["format"] not in (FORMAT, V2, LEGACY):
         raise ValueError("Unknown checkpoint format")
+    if (
+        info["format"] == FORMAT
+        and not {"trial_request", "trial", "stage", "fixed_geometry"} <= info.keys()
+    ):
+        raise ValueError("Missing checkpoint trial provenance")
     if "trial_request" in info and info["trial"] != diagonal_rule(
         info["trial_request"], info["stage"], info["fixed_geometry"]
     ):

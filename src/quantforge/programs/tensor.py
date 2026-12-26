@@ -19,6 +19,12 @@ LAYER = {
     "collect": ["x", "y", "target", "i", "n"],
     "layer": ["x", "y", "memory", "state", "i", "n"],
     "slots": [],
+    "events": [],
+    "sample": ["x", "y", "target", "i", "j"],
+    "pool": ["values", "i"],
+    "read": ["logits", "target", "derivatives", "j"],
+    "stride": [],
+    "output": ["x", "memory", "state"],
 }
 SIGNATURES = {
     **REQUIRED,
@@ -277,6 +283,15 @@ def parse(source):
     require(
         not set(funcs).intersection(LAYER) or "layer" in funcs, "Layer state requires a consumer"
     )
+    require(
+        ("read" in funcs) == ("output" in funcs) and ("stride" not in funcs or "read" in funcs),
+        "Pair read and output",
+    )
+    require(
+        ("pool" in funcs) == bool({"sample", "read"} & funcs.keys()),
+        "Supply pool for sample or read",
+    )
+    require("sample" not in funcs or "events" in funcs, "Submodule sampling requires events")
     return funcs
 
 
@@ -449,6 +464,9 @@ class Program:
         self.calls[name] += 1
         values = dict(zip(SIGNATURES[name], inputs, strict=True))
 
+        factors = {}
+        observed = {}
+
         def expr(v):
             if isinstance(v, ast.Name):
                 return values[v.id]
@@ -474,21 +492,25 @@ class Program:
                 return OPS[type(v.ops[0])](expr(v.left), expr(v.comparators[0]))
             if isinstance(v, ast.Call):
                 args = tuple(map(expr, v.args))
-                if (
-                    v.func.id == "inverse_factor"
-                    and name == "reconstruct"
-                    and "ridge" not in self.trace
-                ):
-                    h = self.ops["gram"](inputs[0])
-                    delta = args[0] - h
-                    self.trace["ridge"] = float(
-                        delta.diagonal().mean() / h.diagonal().mean().clamp_min(1e-20)
-                    )
-                return self.ops[v.func.id](*args)
+                out = self.ops[v.func.id](*args)
+                if name == "reconstruct":
+                    if v.func.id == "inverse_factor":
+                        h = self.ops["gram"](inputs[0])
+                        ratio = (
+                            args[0].diagonal() - h.diagonal()
+                        ).mean() / h.diagonal().mean().clamp_min(1e-20)
+                        factors[id(out)] = (out, float(ratio))
+                    elif v.func.id == "propagate" and id(args[1]) in factors:
+                        observed[id(out)] = (out, factors[id(args[1])][1])
+                return out
             raise ContractError("Invalid expression")
 
         for stmt in self.bodies[name]:
             result = expr(stmt.value)
             if isinstance(stmt, ast.Return):
+                if name == "reconstruct":
+                    self.trace.pop("ridge", None)
+                    if id(result) in observed:
+                        self.trace["ridge"] = observed[id(result)][1]
                 return result
             values[stmt.targets[0].id] = result
