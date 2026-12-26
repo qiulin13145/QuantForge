@@ -4,8 +4,8 @@
   "budget": 253,
   "rounds": 81,
   "device": "cuda",
-  "layer": 0,
-  "projection": "q_proj",
+  "image": "quantforge-worker:local",
+  "gpu": 0,
   "timeout": 14400,
   "visible": {
     "path": "models/Qwen3-4B",

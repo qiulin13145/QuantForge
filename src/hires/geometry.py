@@ -23,7 +23,7 @@ def project(v):
     return (v - (lo + hi) / 2).clamp(-0.125, 0.125)
 
 
-def trial_loss(w, x, log2, one):
+def trial_loss(w, x, log2):
     """Fixed pre-D target. Accumulate sufficient statistics for exact block losses."""
     from . import mx, one_code
 
@@ -31,14 +31,13 @@ def trial_loss(w, x, log2, one):
     nb = w.size(1) // 32
     v = w.float() / sf
     q = mx.encode(v)[0]
-    if one:
-        meta = one_code.build_metadata(v.bfloat16(), q)
+    meta = one_code.build_metadata(v.bfloat16(), q)
     xx = torch.zeros(nb, 32, 32, dtype=torch.float64, device=x.device)
     yy = torch.zeros_like(xx)
     yx = torch.zeros_like(xx)
     for row in x.split(128):
         z = (row.float() * sf).bfloat16()
-        a = one_code.select(z, mx, meta, "candidate") if one else strict(z)
+        a = one_code.select(z, mx, meta)
         orig = row.double().view(-1, nb, 32).transpose(0, 1)
         y = a.double().view(-1, nb, 32).transpose(0, 1)
         xx += orig.mT @ orig
@@ -47,68 +46,40 @@ def trial_loss(w, x, log2, one):
     return _metric_error(w.double().view(-1, nb, 32), q.double().reshape(-1, nb, 32), yy, yx, xx)
 
 
-def fit(w, x, scoring="frozen"):
-    if scoring not in ("frozen", "nearest", "one-code"):
-        raise ValueError("Invalid diagonal trial rule")
-    # x is the BF16 activation after T, before D.
-    D = w.device
-    nb = w.shape[1] // 32
+def fit(w, x):
+    """Propose eight subgroup shifts and backtrack against a single pre-D target."""
+    n = w.shape[1] // 32
 
-    def trial(u=None):
-        sf = 1 if u is None else torch.exp2(u.repeat_interleave(4, 1)).reshape(-1)
-        a = w / sf
-        q = strict(a.float()).bfloat16()
-        xx = torch.zeros(nb, 32, 32, device=D, dtype=torch.float64)
-        qq = torch.zeros_like(xx)
-        qx = torch.zeros_like(xx)
-        for raw in x.split(2048):
-            z = raw.float() if u is None else (raw.float() * sf).half().float()
-            y = strict(z).double().reshape(-1, nb, 32)
-            z = z.double().reshape_as(y)
-            xx += torch.einsum("nbi,nbj->bij", z, z)
-            qq += torch.einsum("nbi,nbj->bij", y, y)
-            qx += torch.einsum("nbi,nbj->bij", y, z)
-        wb = a.double().reshape(-1, nb, 32)
-        qb = q.double().reshape_as(wb)
-        obj = _metric_error(wb, qb, qq, qx, xx)
-        if u is not None:
-            return obj
+    def gram(a):
+        blocks = a.double().reshape(-1, n, 8, 4)
+        return torch.einsum("rbgi,rbgj->bgij", blocks, blocks)
 
-        def diag(v):
-            return v.reshape(nb, 8, 4, 8, 4).diagonal(dim1=1, dim2=3).movedim(-1, 1)
+    # Nearest encoding estimates the two risks for the proposed direction.
+    cx = torch.zeros(n, 8, 4, 4, device=w.device, dtype=torch.float64)
+    ce = torch.zeros_like(cx)
+    for row in x.split(2048):
+        raw = row.float()
+        cx += gram(raw)
+        ce += gram(strict(raw).double() - raw.double())
+    q = strict(w.float()).bfloat16()
+    rx = (gram(w) * ce.mT).sum((-1, -2)) / len(x)
+    rw = (gram(q.double() - w.double()) * cx.mT).sum((-1, -2)) / len(x)
+    eps = (2**-12) * (rx + rw).median(-1, keepdim=True).values
+    num, den = rx + eps, rw + eps
+    valid = ((num > 0) & (den > 0)).all(-1, keepdim=True)
+    v = torch.log2(torch.where(valid, num, 1.0) / torch.where(valid, den, 1.0))
+    u = torch.where(valid, project((v - v.mean(-1, keepdim=True)) / 8), 0.0)
 
-        cx = diag(xx) / len(x)
-        ce = diag(xx + qq - qx - qx.mT) / len(x)
-
-        def gram(z):
-            z = z.reshape(-1, nb, 8, 4)
-            return torch.einsum("rbgi,rbgj->bgij", z, z)
-
-        rx = (gram(wb) * ce.mT).sum((-1, -2))
-        rw = (gram(qb - wb) * cx.mT).sum((-1, -2))
-        eps = (2**-12) * (rx + rw).median(-1, keepdim=True).values
-        # Undefined ratios do not provide a direction. Preserve identity
-        # for that block, without perturbing any well-defined trial.
-        num, den = rx + eps, rw + eps
-        valid = ((num > 0) & (den > 0)).all(-1, keepdim=True)
-        v = 0.25 * torch.log2(torch.where(valid, num, 1.0) / torch.where(valid, den, 1.0))
-        return obj, torch.where(valid, project(0.5 * (v - v.mean(-1, keepdim=True))), 0.0)
-
-    j0, u = trial()
-    if scoring == "frozen":
-        jf, jh = trial(u), trial(u / 2)
-    else:
-        j0, jf, jh = [
-            trial_loss(w, x, v, scoring == "one-code") for v in (torch.zeros_like(u), u, u / 2)
-        ]
+    # All three losses use one-code A4 and the same unscaled X and W.
+    jf, jh, j0 = [trial_loss(w, x, step) for step in (u, u / 2, torch.zeros_like(u))]
     a = torch.where((jf <= j0)[:, None], u, torch.where((jh <= j0)[:, None], u / 2, 0.0))
     assert torch.isfinite(jf + jh + j0).all() and a.sum(-1).abs().max() < 1e-8
     return a.float()
 
 
-def sign_bank(dev, n=8):
+def sign_bank(dev):
     rnd = torch.Generator().manual_seed(0)
-    s = torch.randint(0, 2, (n, 32), generator=rnd).float() * 2 - 1
+    s = torch.randint(0, 2, (8, 32), generator=rnd).float() * 2 - 1
     s[0] = 1.0
     s[:, -1] = s[:, :-1].prod(-1)
     assert (s.prod(-1) == 1).all()
@@ -137,16 +108,16 @@ def risk(w, x):
     return torch.stack(losses)
 
 
-def balanced(w, x, width, power=0.75, with_shear=True, scoring="frozen"):
+def balanced(w, x, width):
     dev = w.device
-    base = ms.build_transform(x, w, strict, dev, power=power, chunk=width, with_g=with_shear)
-    t, ti = choose_basis(w, x, width, base.t, base.ti, 8)
+    base = ms.build_transform(x, w, strict, dev, chunk=width)
+    t, ti = choose_basis(w, x, width, base.t, base.ti)
     v = ms.apply_weight(w, ti)
     z = torch.cat([ms.apply_activation(a, t) for a in x.split(8192)])
-    return {"transform": t, "inverse": ti, "serb_log2": fit(v, z, scoring)}
+    return {"transform": t, "inverse": ti, "serb_log2": fit(v, z)}
 
 
-def choose_basis(w, x, width, forward, inverse, count):
+def choose_basis(w, x, width, forward, inverse):
     dev = w.device
     h = ms.hadamard32(dtype=torch.float32, device=dev)
     # An even sign pattern before H32 is orthogonal, independent of scale.
@@ -154,7 +125,7 @@ def choose_basis(w, x, width, forward, inverse, count):
     t = forward.clone()
     ti = inverse.clone()
     samples = x.view(-1, width, x.size(-1))[:, ::32].reshape(-1, x.size(-1))
-    for j, s in enumerate(sign_bank(dev, count)):
+    for j, s in enumerate(sign_bank(dev)):
         rot = (h * s) @ h.T
         a, b = (rot @ forward, inverse @ rot.T) if j else (forward, inverse)
         loss = risk(ms.apply_weight(w, b), ms.apply_activation(samples, a))

@@ -5,54 +5,26 @@ from pathlib import Path
 
 import torch
 
-from _mxcore.io import model_load, pack, tokens
+from _mxcore.io import model_load, pack
 
-from . import checkpoint, feedback, geometry, mx, one_code, recovery, runtime
+from . import checkpoint, feedback, geometry, one_code, recovery, runtime
 from .layers import first_calls, forward, mods
 
-ABLATIONS = (
-    "no-interleave",
-    "no-shear",
-    "no-diagonal",
-    "gptq",
-    "nearest",
-    "sensitivity",
-    "attention-only",
-    "mlp-only",
-)
 
-
-def projection(w, x, width, ablation=None, *, standalone=False, trial):
-    if ablation != "no-interleave":
-        w = geometry.reorder(w)
-        x = geometry.reorder(x)
-    chart = geometry.balanced(w, x, width, with_shear=ablation != "no-shear", scoring=trial)
-    if ablation == "no-diagonal":
-        chart["serb_log2"].zero_()
+def projection(w, x, width):
+    """Fit the geometry, reconstruct W4, then build one-code A4 statistics."""
+    w, x = geometry.reorder(w), geometry.reorder(x)
+    chart = geometry.balanced(w, x, width)
     z, v = geometry.view(x, w, chart)
-    if standalone:
-        return dict(
-            **pack(*mx.encode(v)), transform=chart["transform"], serb_log2=chart["serb_log2"]
-        )
-    if ablation == "gptq":
-        q, c, e = feedback.causal(v, feedback.metric(feedback.gram(z), 0.01))
-    else:
-        q, c, e = feedback.reconstruct(v, z)
-    state = dict(**pack(q, c, e), transform=chart["transform"], serb_log2=chart["serb_log2"])
-    if ablation != "nearest":
-        meta = one_code.build_metadata(v.bfloat16(), q)
-        if ablation == "sensitivity":
-            meta["K"].zero_()
-        state.update(G=meta["G"], K=meta["K"])
-    return state
-
-
-def nearest_state(w, state):
-    # Hold the chart fixed for the stage-I ablation.
-    inv = torch.linalg.inv(state["transform"].double()).float()
-    v = geometry.ms.apply_weight(geometry.reorder(w), inv).float()
-    v /= torch.exp2(state["serb_log2"].repeat_interleave(4, 1).reshape(-1))
-    return dict(**pack(*mx.encode(v)), transform=state["transform"], serb_log2=state["serb_log2"])
+    q, c, e = feedback.reconstruct(v, z)
+    meta = one_code.build_metadata(v.bfloat16(), q)
+    return {
+        **pack(q, c, e),
+        "transform": chart["transform"],
+        "serb_log2": chart["serb_log2"],
+        "G": meta["G"],
+        "K": meta["K"],
+    }
 
 
 @torch.no_grad()
@@ -62,33 +34,18 @@ def quantize(
     output,
     *,
     device="cuda",
-    stage=3,
     smoke=False,
-    ablation=None,
     tokenizer=True,
-    fixed_geometry=False,
-    trial=None,
     report=None,
     teacher_device=None,
 ):
-    """Select the diagonal search rule explicitly. Reduced inputs require explicit smoke mode."""
-    if stage not in (1, 2, 3):
-        raise ValueError("Unknown stage")
+    """Build the full three-stage HiRes model from BF16 calibration windows."""
     if not smoke and tuple(ids.shape) != (128, 2048):
         raise ValueError("Expected 128 windows of 2048 tokens")
     if ids.ndim != 2 or len(ids) < 8 or len(ids) % 4 or ids.size(1) < 8:
         raise ValueError(
             "Expected a multiple of four windows, at least eight rows and eight tokens"
         )
-    if ablation and (ablation not in ABLATIONS or stage != 3):
-        raise ValueError("Use a single within-stage ablation on the full model")
-    if fixed_geometry and stage != 1:
-        raise ValueError("Fixed geometry replay requires stage 1")
-    standalone = stage == 1 and not fixed_geometry
-    rule = checkpoint.diagonal_rule(trial, stage, fixed_geometry)
-    if report is not None:
-        report.update(trial_request=trial, trial=rule)
-    interleave = ablation != "no-interleave"
     torch.manual_seed(0)
     device = torch.device(device)
     output = Path(output)
@@ -109,61 +66,35 @@ def quantize(
             layer.to(device)
             _, raw = forward(layer, calls, True)
             states = {}
-            export = {}
             for name, p in mods(layer).items():
-                x = raw.pop(name).to(device)
-                state = projection(
-                    p.weight, x, ids.shape[1], ablation, standalone=standalone, trial=rule
-                )
-                states[name] = state
-                export[name] = nearest_state(p.weight, state) if fixed_geometry else state
-                del x, state
-            checkpoint.encode_layer(export, root / checkpoint.layer_name(i))
-            handles = runtime.mount(layer, states, interleave=interleave)
+                states[name] = projection(p.weight, raw.pop(name).to(device), ids.shape[1])
+            checkpoint.encode_layer(states, root / checkpoint.layer_name(i))
+            handles = runtime.mount(layer, states)
             calls, _ = forward(layer, calls)
             for h in handles:
                 h.remove()
             layer.cpu()
-            del raw, states, export, handles
+            del raw, states, handles
             print(f"Quantized layer {i + 1}/{len(model.model.layers)}", flush=True)
         del calls
-        rank = None
-        if stage == 3:
-            model.to(device)
-            for i, layer in enumerate(model.model.layers):
-                runtime.mount(
-                    layer,
-                    checkpoint.read_layer(layer, root / checkpoint.layer_name(i), device),
-                    interleave=interleave,
-                )
-            teacher = model_load(model_name)
-            n = len(ids) // 4
-            beta, _ = recovery.local(model, teacher, ids[: 2 * n])
-            model.cpu()
-            teacher.to(teacher_device or device)
-            targets = [recovery.representation(teacher, row).cpu() for row in ids[2 * n :]]
-            del teacher
-            model.to(device)
-            step, risks = recovery.fit(model, targets[:n], ids[2 * n : 3 * n], beta)
-            if ablation in ("attention-only", "mlp-only"):
-                step = recovery.single_direction(risks, int(ablation == "mlp-only"))
-            diagnostics = recovery.examine(model, targets[n:], ids[3 * n :], beta, step)
-            if report is not None:
-                report.update(risks=risks, step=step.tolist(), verification=diagnostics)
-            rank = (beta, step)
-        checkpoint.finish(
-            model,
-            root,
-            stage,
-            rank,
-            "smoke" if smoke else "hires",
-            ablation,
-            trial=rule,
-            trial_request=trial,
-            fixed_geometry=fixed_geometry,
-        )
+        model.to(device)
+        for i, layer in enumerate(model.model.layers):
+            runtime.mount(
+                layer,
+                checkpoint.read_layer(layer, root / checkpoint.layer_name(i), device),
+            )
+        teacher = model_load(model_name)
+        n = len(ids) // 4
+        beta, _ = recovery.local(model, teacher, ids[: 2 * n])
+        model.cpu()
+        teacher.to(teacher_device or device)
+        targets = [recovery.representation(teacher, row).cpu() for row in ids[2 * n :]]
+        del teacher
+        model.to(device)
+        step, risks = recovery.fit(model, targets[:n], ids[2 * n : 3 * n], beta)
+        diagnostics = recovery.examine(model, targets[n:], ids[3 * n :], beta, step)
+        if report is not None:
+            report.update(risks=risks, step=step.tolist(), verification=diagnostics)
+        checkpoint.finish(model, root, beta, step, "smoke" if smoke else "hires")
         root.rename(output)
     return output
-
-
-__all__ = ["ABLATIONS", "model_load", "nearest_state", "pack", "projection", "quantize", "tokens"]

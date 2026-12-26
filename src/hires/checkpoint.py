@@ -14,9 +14,8 @@ from _mxcore.io import digest
 from . import mx
 from .layers import mods
 
-LEGACY = "hires-e2m1-e8m0-b32-v1"
-V2 = "hires-e2m1-e8m0-b32-v2"
-FORMAT = "hires-e2m1-e8m0-b32-v3"
+FORMAT = "hires-e2m1-e8m0-b32-v4"
+DIAGONAL_RULE = "one-code-fixed-target"
 
 
 def compress(x):
@@ -95,70 +94,41 @@ def layer_name(i):
     return f"layer-{i:04d}.safetensors"
 
 
-def diagonal_rule(request, stage, fixed_geometry=False):
-    if request == "paper":
-        return "nearest" if stage == 1 and not fixed_geometry else "one-code"
-    if request == "frozen":
-        return "frozen"
-    raise ValueError("Choose trial='paper' or trial='frozen' explicitly")
-
-
-def finish(
-    model, root, stage, rank, recipe, ablation, *, trial, trial_request, fixed_geometry=False
-):
-    if trial != diagonal_rule(trial_request, stage, fixed_geometry):
-        raise ValueError("Inconsistent diagonal rule")
+def finish(model, root, beta, step, recipe):
     excluded = {id(p.weight) for layer in model.model.layers for p in mods(layer).values()}
     tensors = {
         k: v.detach().cpu().contiguous()
         for k, v in model.named_parameters()
         if id(v) not in excluded
     }
-    if rank is not None:
-        tensors.update({"hires.beta_z": compress(rank[0]), "hires.step_z": compress(rank[1])})
+    tensors.update({"hires.beta_z": compress(beta), "hires.step_z": compress(step)})
     model.config.save_pretrained(root)
     save_file(tensors, str(root / "other.safetensors"))
     info = {
         "format": FORMAT,
-        "stage": stage,
         "recipe": recipe,
-        "ablation": ablation,
-        "trial": trial,
-        "trial_request": trial_request,
-        "fixed_geometry": fixed_geometry,
+        "diagonal_rule": DIAGONAL_RULE,
         "files": {p.name: digest(p) for p in root.iterdir() if p.is_file()},
     }
     (root / "hires.json").write_text(json.dumps(info, indent=2))
 
 
 @torch.no_grad()
-def load_checkpoint(root, device="cuda", optimized=False, stage=None):
+def load_checkpoint(root, device="cuda", optimized=False):
     from transformers import AutoConfig, AutoModelForCausalLM
 
     from .runtime import mount, recover
 
     root = Path(root)
     info = json.loads((root / "hires.json").read_text())
-    if info["format"] not in (FORMAT, V2, LEGACY):
-        raise ValueError("Unknown checkpoint format")
-    if (
-        info["format"] == FORMAT
-        and not {"trial_request", "trial", "stage", "fixed_geometry"} <= info.keys()
-    ):
-        raise ValueError("Missing checkpoint trial provenance")
-    if "trial_request" in info and info["trial"] != diagonal_rule(
-        info["trial_request"], info["stage"], info["fixed_geometry"]
-    ):
-        raise ValueError("Inconsistent checkpoint diagonal rule")
+    if info.get("format") != FORMAT or info.get("diagonal_rule") != DIAGONAL_RULE:
+        raise ValueError("Expected a full HiRes v4 checkpoint with one-code diagonal trials")
     required = {"config.json", "other.safetensors"}
     if not required.issubset(info["files"]):
         raise ValueError("Incomplete manifest")
     for name, h in info["files"].items():
         if Path(name).name != name or digest(root / name) != h:
             raise ValueError(f"Corrupt checkpoint: {name}")
-    stage = info["stage"] if stage is None else stage
-    if stage != info["stage"] and (info["stage"], stage) != (3, 2):
-        raise ValueError("Only a full checkpoint may also be evaluated at stage II")
     cfg = AutoConfig.from_pretrained(root, local_files_only=True)
     from accelerate import init_empty_weights
 
@@ -169,25 +139,13 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
     if any(layer_name(i) not in info["files"] for i in range(len(model.model.layers))):
         raise ValueError("Missing projection file")
     extra = load_file(str(root / "other.safetensors"))
-    beta = extra.pop("hires.beta", None)
-    step = extra.pop("hires.step", None)
-    if "hires.beta_z" in extra or "hires.step_z" in extra:
-        if beta is not None or step is not None:
-            raise ValueError("Duplicate terminal coefficients")
-        beta = expand(extra.pop("hires.beta_z"), (len(model.model.layers), 2))
-        step = expand(extra.pop("hires.step_z"), (2,))
+    beta = expand(extra.pop("hires.beta_z"), (len(model.model.layers), 2))
+    step = expand(extra.pop("hires.step_z"), (2,))
     # Replace meta parameters layer by layer. Re-tie embeddings before moving to CUDA.
     _, unexpected = model.load_state_dict(extra, strict=False, assign=True)
     model.tie_weights()
     if unexpected:
         raise ValueError("Unexpected parameters")
-    if stage == 3 and (
-        beta is None
-        or step is None
-        or beta.shape != (len(model.model.layers), 2)
-        or step.shape != (2,)
-    ):
-        raise ValueError("Invalid recovery metadata")
     for i, layer in enumerate(model.model.layers):
         for p in mods(layer).values():
             p.weight = torch.nn.Parameter(
@@ -196,13 +154,11 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
         layer.to(device)
         states = read_layer(layer, root / layer_name(i), device)
         for state in states.values():
-            expected_one = info["stage"] != 1 and info.get("ablation") != "nearest"
-            if not {"transform", "serb_log2"} <= state.keys() or ("K" in state) != expected_one:
+            if not {"transform", "serb_log2", "K"} <= state.keys():
                 raise ValueError("Incomplete operand metadata")
-        mount(layer, states, optimized, interleave=info.get("ablation") != "no-interleave")
+        mount(layer, states, optimized)
     model.to(device).eval()
-    if stage == 3:
-        recover(model, beta, step, optimized)
+    recover(model, beta, step, optimized)
     return model
 
 

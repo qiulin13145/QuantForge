@@ -3,14 +3,15 @@
 import argparse
 import json
 import os
+import subprocess
 from pathlib import Path
 
 from .agents.accounting import session
 from .agents.api import API, totals
+from .evaluator import Evaluator
 from .protocol import require
-from .search.engine import Search
-from .search.evaluator import Evaluator
-from .search.store import Run, commit, identity, key, read, validated, workspace
+from .search import Search
+from .workspace import Run, commit, identity, key, read, validated, workspace
 
 
 def configuration(path, require_api=True):
@@ -18,6 +19,17 @@ def configuration(path, require_api=True):
     require(c["mode"] in ("production", "comparison", "rtn"), "Unknown protocol")
     for k in ("budget", "rounds", "seed"):
         require(type(c[k]) is int and c[k] >= int(k != "seed"), "Invalid " + k)
+    if "allocation" in c:
+        limits = c["allocation"]
+        require(
+            c["mode"] == "rtn"
+            and set(limits) == {"F", "C", "P"}
+            and all(type(x) is int and x >= 0 for x in limits.values())
+            and sum(limits.values()) == c["budget"]
+            and limits["F"] <= c["rounds"]
+            and limits["P"] <= limits["F"],
+            "Invalid RTN allocation",
+        )
     for k in ("visible", "transfer"):
         require(k in c, "Missing " + k + " model")
         for field in ("path", "cache", "tasks"):
@@ -28,14 +40,20 @@ def configuration(path, require_api=True):
     )
     require(
         c.get("device", "cuda") in ("cuda", "cpu"),
-        "Select cpu or cuda. Use CUDA_VISIBLE_DEVICES to select the GPU.",
+        "Select cpu or cuda. Set gpu to a single GPU index.",
     )
-    require(type(c.get("layer", 0)) is int and c.get("layer", 0) >= 0, "Invalid diagnostic layer")
-    require(
-        c.get("projection", "q_proj")
-        in {p + "_proj" for p in ("q", "k", "v", "o", "up", "gate", "down")},
-        "Invalid diagnostic projection",
-    )
+    require(type(c.get("gpu", 0)) is int and c.get("gpu", 0) >= 0, "Invalid GPU index")
+    # Pin the worker image rather than a mutable tag for the entire run.
+    c["image"] = subprocess.check_output(
+        [
+            "docker",
+            "image",
+            "inspect",
+            "--format={{.Id}}",
+            c.get("image", "quantforge-worker:local"),
+        ],
+        text=True,
+    ).strip()
     for k in ("coder", "proposer") if require_api else ():
         opts = c["api"][k]
         if opts.get("tokenizer"):
@@ -57,16 +75,24 @@ def configuration(path, require_api=True):
 
 
 def audit(root):
-    """Recheck local packet hashes, Eq. 12, gate decisions, lineage and charges."""
-    from .search.audit import replay
+    """Recheck local packet hashes, control selection, gate decisions, lineage and charges."""
+    from .audit import replay
 
     state = validated(root / "state.json")
     counts = replay(root, state)
+    seconds = {}
+    for row in state["ledger"]:
+        observation = state["cache"][row["id"]]
+        if row["cost"] and "seconds" in observation:
+            seconds.setdefault(row["kind"], []).append(observation["seconds"])
     best = state["best"]
     return {
         "rounds": len(state["history"]),
         "calls": sum(counts.values()),
         "costs": counts,
+        "unspent": state["budget"] - sum(counts.values()),
+        "heldout_checks": len(state["heldout"]),
+        "worker_seconds": seconds,
         "best": best,
         "smoke": state["smoke"],
         "usage": totals(root),
@@ -81,7 +107,7 @@ def main():
     )
     evaluate.add_argument("--program", required=True)
     evaluate.add_argument("--config", required=True)
-    evaluate.add_argument("--suite", choices=("fit3", "wt2"), default="fit3")
+    evaluate.add_argument("--suite", choices=("fit3", "wt2"))
     search = cmds.add_parser("search")
     search.add_argument("--config", required=True)
     search.add_argument("--steps", type=int)
@@ -92,22 +118,23 @@ def main():
         c.add_argument("--run", required=True)
     a = p.parse_args()
     if a.action == "evaluate":
-        from .programs.tensor import parse
-        from .search.evaluator import worker
+        from .evaluator import worker
 
         cfg = configuration(a.config, require_api=False)
+        suite = a.suite or ("wt2" if cfg["mode"] == "rtn" else "fit3")
         source = Path(a.program).read_text()
-        parse(source)
+        compile(source, "candidate.py", "exec")
         params = {
             "model": cfg["visible"],
-            "suite": a.suite,
+            "suite": suite,
             "device": cfg.get("device", "cuda"),
             "source": source,
-            "site": {"projection": cfg.get("projection", "q_proj"), "layer": cfg.get("layer", 0)},
+            "image": cfg["image"],
+            "gpu": cfg.get("gpu", 0),
             "smoke_limit": cfg.get("smoke_limit"),
         }
         timeout = cfg.get("timeout", 7200)
-        ref = worker(dict(params, kind="bf16"), timeout) if a.suite != "wt2" else None
+        ref = worker(dict(params, kind="bf16"), timeout) if suite != "wt2" else None
         report = worker(dict(params, kind="F", bf16=ref), timeout)
         require("entry_failure" not in report, str(report))
         print(json.dumps(dict(report, reference=ref, smoke="smoke_limit" in cfg), indent=2))

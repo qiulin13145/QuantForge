@@ -16,6 +16,6 @@ hires prepare --model models/Qwen3-4B --data data/raw --output data/Qwen3-4B
 
 [Window selection](../src/_mxcore/data.py) draws a document index and then an offset using a CPU PyTorch generator. It skips short documents. C4 evaluation uses 64 windows. WikiText-2 uses full nonoverlapping windows after joining the text column with two newlines.
 
-The [search scorer](../src/quantforge/search/scoring.py) also needs `arc_challenge/validation.parquet` under each configured task root. Supply the 299 validation rows with original question, choices, labels and answer keys. It scores answers using mean continuation log probability. Perplexity uses all next-token positions within each window.
+The [search scorer](../src/quantforge/scoring.py) also needs `arc_challenge/validation.parquet` under each configured task root. Supply the 299 validation rows with original question, choices, labels and answer keys. It scores answers using mean continuation log probability. Perplexity uses all next-token positions within each window.
 
 For perplexity the damage is the quantized value divided by its BF16 reference minus one. For accuracy it is one minus that ratio. Fit-3 is half the sum of mean and maximum damage across WikiText-2, C4 and ARC-Challenge. The score retains negative damage. Lower is better. The worker reads local files offline. Cache dimensions alone cannot establish dataset provenance.

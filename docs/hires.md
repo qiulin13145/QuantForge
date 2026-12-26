@@ -8,10 +8,10 @@ HiRes quantizes the Q, K, V, output, gate, up and down projections in every deco
 
 ```python
 from hires import quantize, load_checkpoint
-from hires.quantize import tokens
+from _mxcore.io import tokens
 
 cal = tokens("data/Qwen3-8B/calib_c4_n128_l2048_s0.pt")
-bundle = quantize("models/Qwen3-8B", cal, "checkpoints/Qwen3-8B", trial="paper")
+bundle = quantize("models/Qwen3-8B", cal, "checkpoints/Qwen3-8B")
 model = load_checkpoint(bundle, device="cuda", optimized=True)
 ```
 
@@ -23,18 +23,11 @@ Use `--teacher-device cuda:1` to place the teacher's target extraction on anothe
 
 Eight deterministic sign patterns are compared per block. The identity wins ties. A change must improve both calibration folds. A bounded zero-sum log-scale vector balances eight groups of four coordinates. The paired inverse acts on weights. This keeps the pre-quantization operator invariant up to floating-point rounding.
 
-### Choosing the diagonal trial rule
+### Diagonal balance
 
-The CLI and Python builder require an explicit choice. Both modes use the final one-code A4 rule in a full build. They differ **before** weight reconstruction, when selecting the diagonal scale.
+[The diagonal search](../src/hires/geometry.py) scores the full shift, half shift and identity with the same pre-scale block product `X W^T` as the reference. Each trial re-encodes the scaled weight with RTN and the activation with the one-code rule. The first step whose relative squared error is at most the identity error wins. Undefined subgroup risk ratios retain the identity. Stage II reconstructs the final weights from the selected coordinates.
 
-| Build choice | Scoring the full, half and identity trials | Resolved rule in `hires.json` |
-| --- | --- | --- |
-| `--trial paper` | Fixed pre-scale reference and one-code activation scoring for the full algorithm. Standalone Stage I uses nearest activations. | `one-code` or `nearest` |
-| `--trial frozen` | Nearest activations, FP16 intermediate rounding on the scaled trials and the corresponding per-trial target. | `frozen` |
-
-The archived seven-model evaluation implementation uses the **frozen** rule. The **paper** choice implements the one-code trial formula in the algorithm description. They can select different scales and produce different downstream weights. Scores measured with the former cannot be attributed to the latter without a new evaluation. This distinction concerns diagonal trials only.
-
-Blocks with an undefined risk ratio retain identity scaling. New v3 checkpoints require both `trial_request` and the resolved `trial`. Loading checks consistency. Older checkpoints may lack the request field. For comparisons, record both fields, the stage and whether the geometry was fixed.
+The loader requires a v4 manifest with `diagonal_rule = one-code-fixed-target`. To use weights built with a different selection rule, quantize again from the BF16 checkpoint. Changing the manifest cannot reconstruct the selected scales or weights.
 
 ## Stage II · Discrete weights and one-code activations
 
@@ -58,4 +51,4 @@ The solver minimizes the larger of two normalized quadratic changes for full-voc
 
 [Segmented replay](../src/hires/graph.py) captures fixed-shape operations and executes variable-length SDPA on growing BF16 keys and values. Capture temporarily intercepts the Transformers SDPA dispatcher. Use an isolated process, a single unpadded prompt, full-context attention and greedy fixed-length decoding. Ordinary generation supports EOS stopping. Graph generation returns the requested token count.
 
-Use `hires generate --checkpoint PATH --prompt TEXT --optimized --graph --length 128` for graph decoding. CUDA Graph replay assumes a single unpadded prompt and fixed generation count. The ordinary path honors EOS.
+Use `hires generate --checkpoint PATH --prompt TEXT --optimized --graph --length 128` for graph decoding.

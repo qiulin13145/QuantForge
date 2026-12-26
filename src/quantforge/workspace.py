@@ -7,7 +7,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..protocol import require
+from .protocol import require
 
 
 def canonical(obj):
@@ -118,6 +118,7 @@ class Run:
                         "seed",
                         "rounds",
                         "smoke_limit",
+                        "allocation",
                     )
                     if k in config
                 },
@@ -126,7 +127,7 @@ class Run:
                 "smoke": "smoke_limit" in config,
                 "archive": {},
                 "best": 0,
-                "queue": [],
+                "queue": {},
                 "history": [],
                 "ledger": [],
                 "cache": {},
@@ -154,10 +155,43 @@ class Run:
     def count(self):
         return sum(x["cost"] for x in self.state["ledger"])
 
-    def reserve(self, kind, ident, cost, packet):
+    def remaining(self):
+        limits = self.config.get("allocation", {})
+        used = {k: 0 for k in limits}
+        for row in self.state["ledger"]:
+            name = "F" if row["kind"] == "E" else row["kind"]
+            if name in used:
+                used[name] += row["cost"]
+        return {k: n - used[k] for k, n in limits.items()}
+
+    @staticmethod
+    def check_local(result, local):
+        if "entry_failure" in result and "metrics" not in result:
+            require(not result["checks"], "Aborted before any condition")
+            return
+        expected = {"C:" + name for name in local["controls"]}
+        if local["probe"]:
+            expected.add("P")
+        require(set(result["checks"]) == expected, "Local execution differs from registration")
+        for item in result["checks"].values():
+            require("seconds" in item and item["seconds"] >= 0, "Missing local measurement time")
+            require(
+                "failed" in item or "metrics" in item,
+                "Missing local measurement",
+            )
+
+    def reserve(self, kind, ident, cost, packet, local=None):
         require(self.state["inflight"] is None, "An interrupted call requires explicit resolution")
-        require(self.count() + cost <= self.config["budget"], "Budget exhausted")
+        extra = len(local["controls"]) + int(local["probe"]) if local else 0
+        require(self.count() + cost + extra <= self.config["budget"], "Budget exhausted")
         item = {"kind": kind, "id": ident, "cost": cost, "packet": packet, "status": "running"}
+        for name, left in self.remaining().items():
+            used = int(name == kind) * cost
+            if local:
+                used += (
+                    len(local["controls"]) if name == "C" else int(local["probe"] and name == "P")
+                )
+            require(used <= left, f"Exhausted {name} calls")
         self.state["ledger"].append(item)
         self.state["inflight"] = len(self.state["ledger"]) - 1
         self.commit()
@@ -169,5 +203,23 @@ class Run:
             entry["id"] = key(["infrastructure", index, entry["id"]])
         entry.update(status=status, result_hash=key(result))
         self.state["cache"][entry["id"]] = result
+        # One worker owns the shared tensors. Charge each executed condition once.
+        if status == "done" and entry["kind"] in ("F", "C", "E"):
+            for name, observation in sorted(
+                result.get("checks", {}).items(), key=lambda pair: (pair[0] != "P", pair[0])
+            ):
+                ident = key([entry["id"], entry["packet"], name])
+                self.state["ledger"].append(
+                    {
+                        "kind": name.split(":")[0],
+                        "condition": name,
+                        "id": ident,
+                        "packet": entry["packet"],
+                        "cost": 1,
+                        "status": "failed" if "failed" in observation else "done",
+                        "result_hash": key(observation),
+                    }
+                )
+                self.state["cache"][ident] = observation
         self.state["inflight"] = None
         self.commit()

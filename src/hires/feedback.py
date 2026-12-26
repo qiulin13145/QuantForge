@@ -15,37 +15,29 @@ def gram(x):
     return h.div_(len(x))
 
 
-def metric(h, ridge=0.01, local=0.0):
-    # shrink toward the observed within-codebook covariance, without a dense mask
+def metric(h):
     a = h.clone()
-    if local:
-        b = h.shape[0] // 32
-        block = a.view(b, 32, b, 32).diagonal(dim1=0, dim2=2)
-        block.mul_(1 + local)
-    a.diagonal().add_(ridge * h.diagonal().mean())
+    a.diagonal().add_(0.5 * h.diagonal().mean())
     return a
 
 
-def causal(w, a, gain=1.0):
+def causal(w, a):
     inv = torch.cholesky_inverse(torch.linalg.cholesky(a))
     u = torch.linalg.cholesky(inv, upper=True)
     u.div_(u.diagonal().clone()[:, None])
-    u.mul_(gain)
     u.diagonal().fill_(1.0)
 
     return propagate(w, u)
 
 
-def polish(w, a, state, steps=3, cross=None):
+def polish(w, a, state):
     # One displacement per output row and Block-32, then exact full-row test
     # against the simultaneous changes. Exponents are fixed during refinement.
     q, c, e = state
     q = q.float()
     scale = a.diagonal()
-    for i in range(steps):
+    for _ in range(3):
         gradient = (q - w) @ a
-        if cross is not None:
-            gradient.sub_(cross)
         z = (q - gradient / scale).unflatten(1, (-1, 32))
         ci = api.nearest_codes(z, e)
         delta = api.decode_codes(ci, e).flatten(1) - q
@@ -70,15 +62,16 @@ def normalized_gram(z):
     return h.mul_(z.size(1) / len(z))
 
 
-def pivot(w, h, rule, steps=3):
-    if rule == "fixed":
-        return polish(w, h, causal(w, h))
-    if rule == "conditional":
-        importance = torch.cholesky_inverse(torch.linalg.cholesky(h)).diagonal().reciprocal()
-    elif rule == "pivot":
-        importance = h.diagonal()
-    else:
-        raise ValueError(rule)
+def moments(z):
+    h = gram(z)
+    a = metric(h)
+    b = metric(normalized_gram(z) * h.diagonal().mean())
+    return (a + b) * 0.5
+
+
+def reconstruct(w, z):
+    h = moments(z)
+    importance = torch.cholesky_inverse(torch.linalg.cholesky(h)).diagonal().reciprocal()
     v = importance.view(-1, 32)
     blocks = v.sum(1).argsort(descending=True, stable=True)
     ix = (
@@ -87,19 +80,7 @@ def pivot(w, h, rule, steps=3):
     )[blocks].flatten()
     t = w[:, ix].contiguous()
     g = h[ix][:, ix].contiguous()
-    q, c, e = polish(t, g, causal(t, g), steps=steps)
+    q, c, e = polish(t, g, causal(t, g))
     ib = blocks.argsort()
     rev = ix.argsort()
     return q[:, rev], c[:, rev], e[:, ib]
-
-
-def moments(z):
-    h = gram(z)
-    a = metric(h, 0.5)
-    b = metric(normalized_gram(z) * h.diagonal().mean(), 0.5)
-    return (a + b) * 0.5
-
-
-def reconstruct(w, z):
-    h = moments(z)
-    return pivot(w, h, "conditional")

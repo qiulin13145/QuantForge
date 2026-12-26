@@ -31,13 +31,11 @@ def build_metadata(transformed_weight: torch.Tensor, quantized_weight: torch.Ten
     return {"G": gram.float(), "K": cross.float(), "H": error_gram.float()}
 
 
-def select(x, api, metadata, mode: str, *, validate_finite: bool = True, observe=None):
+def select(x, api, metadata):
     """Choose baseline or one coordinate/code using the exact frozen-exponent score."""
-    if mode not in ("candidate", "anti"):
-        raise ValueError("HiRes mode must be candidate or anti")
     if not torch.is_floating_point(x) or int(x.shape[-1]) % BLOCK:
         raise ValueError("HiRes requires floating input with Block-32 final dimension")
-    if validate_finite and not bool(torch.isfinite(x).all()):
+    if not bool(torch.isfinite(x).all()):
         raise ValueError("HiRes input contains NaN or infinity")
     blocks = x.reshape(*x.shape[:-1], -1, BLOCK)
     groups = int(blocks.shape[-2])
@@ -52,7 +50,7 @@ def select(x, api, metadata, mode: str, *, validate_finite: bool = True, observe
     d0 = q0 - source
     gd0 = torch.einsum("gij,...gj->...gi", gram, d0)
     kx = torch.einsum("gij,...gj->...gi", cross, source)
-    gradient = gd0 - kx if mode == "candidate" else gd0 + kx
+    gradient = gd0 - kx
 
     code_shape = (1,) * exponent.ndim + (CANONICAL_CODES,)
     legal_codes = torch.arange(CANONICAL_CODES, dtype=torch.uint8, device=x.device).reshape(
@@ -79,26 +77,8 @@ def select(x, api, metadata, mode: str, *, validate_finite: bool = True, observe
         ).unsqueeze(-1),
     )
     changed = selected_codes != base_codes
-    if validate_finite and bool((changed.sum(dim=-1) > 1).any()):
+    if bool((changed.sum(dim=-1) > 1).any()):
         raise AssertionError("HiRes changed more than one code in a Block-32")
     output = decoded.reshape_as(x).to(x.dtype)
     del scores, delta, legal_values, gradient
-    if observe is not None:
-        observe(
-            {
-                "source": source,
-                "q0": q0,
-                "decoded": decoded,
-                "exponent": exponent,
-                "selected_exponent": exponent,
-                "base_codes": base_codes,
-                "selected_codes": selected_codes,
-                "accepted": accepted,
-                "coordinate": coordinate,
-                "code": code,
-                "best_score": torch.where(accepted, best_score, torch.zeros_like(best_score)),
-                "gd0": gd0,
-                "kx": kx,
-            }
-        )
     return output

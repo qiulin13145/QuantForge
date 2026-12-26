@@ -5,37 +5,33 @@ from .checkpoint import install_weights
 from .layers import mods
 
 
-def activate(x, chart, meta, interleave=True):
-    if chart:
-        x = geometry.transformed_input(geometry.reorder(x) if interleave else x, chart)
-    if not meta:
-        return mx.strict(x)
+def activate(x, chart, meta):
+    x = geometry.transformed_input(geometry.reorder(x), chart)
     if x.is_cuda:
         from .one_code_gpu import fast
 
         return fast(x, mx, meta)
-    return one_code.select(x, mx, meta, "candidate")
+    return one_code.select(x, mx, meta)
 
 
-def hook(s, interleave=True):
+def hook(s):
     chart = {k: s[k] for k in ("transform", "serb_log2") if k in s}
     meta = {k: s[k] for k in ("G", "K") if k in s}
 
     def apply(module, args):
-        return (activate(args[0], chart, meta, interleave), *args[1:])
+        return (activate(args[0], chart, meta), *args[1:])
 
     return apply
 
 
-def mount(layer, states, optimized=False, interleave=True):
+def mount(layer, states, optimized=False):
     install_weights(layer, states)
-    if optimized and interleave and next(layer.parameters()).is_cuda and "K" in states["q_proj"]:
+    if optimized and next(layer.parameters()).is_cuda:
         from .kernels import grouped_hooks
 
         return grouped_hooks(mods(layer), states)
     return [
-        proj.register_forward_pre_hook(hook(states[name], interleave))
-        for name, proj in mods(layer).items()
+        proj.register_forward_pre_hook(hook(states[name])) for name, proj in mods(layer).items()
     ]
 
 

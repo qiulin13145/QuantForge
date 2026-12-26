@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantforge-search"
-version = "0.4.0"
+version = "0.6.0"
 readme = "README.md"
 description = "API-driven controlled program search and HiRes MXFP4 quantization"
 requires-python = ">=3.11"
@@ -27,8 +27,3 @@ include = ["_mxcore*", "quantforge*", "hires*"]
 
 [tool.ruff]
 line-length=100
-
-[tool.ruff.lint.per-file-ignores]
-# These two files are parsed by the tensor interpreter, never imported by the host.
-"src/quantforge/programs/gptq.py" = ["F821"]
-"src/quantforge/programs/rtn.py" = ["F821"]

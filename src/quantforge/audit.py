@@ -4,10 +4,10 @@ import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..protocol import require
-from .engine import Search
 from .evaluator import Evaluator, FailedEvaluation
-from .store import Run, canonical, key, read
+from .protocol import require
+from .search import Search
+from .workspace import Run, canonical, key, read
 
 
 class Recorded:
@@ -24,16 +24,9 @@ class Recorded:
         packet = read(self.root / (tag + ".json"))
         require(key(packet) == tag, "Packet integrity failure")
         return {
-            "choose": row["choice"],
-            "plan": packet["registration"],
-            "code": {
-                "source": packet["source"],
-                "controls": {
-                    c["id"]: c["source"]
-                    for c in packet["conditions"]
-                    if c["kind"] == "control" and "arm" not in c
-                },
-            },
+            "choose": packet["choice"],
+            "plan": packet["plan"],
+            "code": packet["edits"],
             "analyze": row["analysis"],
         }[phase]
 
@@ -63,14 +56,7 @@ class Offline(Evaluator):
         require(ident in self.original["cache"], "Missing observation")
         result = self.original["cache"][ident]
         require(item.get("result_hash") == key(result), "Observation changed")
-        if "profile" in result:
-            site = result["site"]
-            require(
-                result["metrics"] == result["profile"][site]
-                and result["calls"] == result["invocations"][site],
-                "Observation site mismatch",
-            )
-        if kind in ("F", "heldout") and "failed" not in result:
+        if kind in ("F", "heldout") and "failed" not in result and "entry_failure" not in result:
             values = result["values"]
             if "wikitext2" in values:
                 from .scoring import fit
@@ -82,11 +68,14 @@ class Offline(Evaluator):
                     else fit(values, self.original["references"][role])
                 )
                 require(score == result["score"], "Inconsistent objective")
-        if kind == "F" and item["kind"] == "E" and cost and "failed" in result:
-            kind = "E"
-        self.run.reserve(kind, ident, cost, packet)
+        local = context if kind in ("F", "C", "P") else None
+        if local and "failed" not in result:
+            self.run.check_local(result, local)
+        self.run.reserve(kind, ident, cost, packet, local)
+        if kind == "F" and cost and "entry_failure" in result:
+            self.s["ledger"][-1]["kind"] = "E"
         self.run.finish(result, "failed" if "failed" in result else "done")
-        require(item == self.s["ledger"][-1], "Unexpected evaluator identity, charge or order")
+        require(item == self.s["ledger"][index], "Unexpected evaluator identity, charge or order")
         if "failed" in result:
             raise FailedEvaluation(result["failed"])
         if kind == "G":
@@ -115,15 +104,12 @@ def replay(root, state):
             require(i < run.config["rounds"], "Round budget exceeded")
             answers.index = i
             search.checkpoints()
-            run.state["pending"]["rejected"] = row["rejected"]
             computed = search.step()
             require(
                 canonical(row) == canonical(computed), "Inconsistent evidence, verdict or promotion"
             )
         search.checkpoints()
-        if run.config["mode"] == "comparison" and (
-            len(state["history"]) == run.config["rounds"] or run.count() == run.config["budget"]
-        ):
+        if run.config["mode"] == "comparison" and search.finished():
             search.eval.heldout("final", run.state["archive"][str(run.state["best"])]["source"])
         # A resolved interruption can still have an unadjudicated suffix. Never certify it.
         require(not state["pending"], "Unadjudicated packet: resume search before audit")
@@ -137,7 +123,6 @@ def replay(root, state):
             "heldout",
             "ledger",
             "cache",
-            "retired",
         ):
             require(
                 canonical(run.state.get(name)) == canonical(state.get(name)),

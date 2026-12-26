@@ -1,0 +1,39 @@
+{
+  "mode": "rtn",
+  "seed": 0,
+  "budget": 240,
+  "rounds": 240,
+  "device": "cuda",
+  "image": "quantforge-worker:local",
+  "gpu": 0,
+  "timeout": 14400,
+  "visible": {
+    "path": "models/Qwen3-4B",
+    "cache": "data/Qwen3-4B"
+  },
+  "transfer": {
+    "path": "models/Llama-3.1-8B",
+    "cache": "data/Llama-3.1-8B"
+  },
+  "api": {
+    "timeout": 600,
+    "proposer": {
+      "model_env": "QUANTFORGE_PROPOSER_MODEL",
+      "tokenizer": "tokenizers/proposer.json",
+      "base_url_env": "QUANTFORGE_API_BASE",
+      "send_seed": true,
+      "reasoning_effort": "xhigh"
+    },
+    "coder": {
+      "model_env": "QUANTFORGE_CODER_MODEL",
+      "base_url_env": "QUANTFORGE_API_BASE",
+      "send_seed": true,
+      "reasoning_effort": "high"
+    }
+  },
+  "allocation": {
+    "F": 141,
+    "C": 69,
+    "P": 30
+  }
+}

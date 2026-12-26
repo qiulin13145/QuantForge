@@ -35,12 +35,9 @@ def bounded(phase, context, options, *, reserve=0, memory_reserve=0):
         "queue",
         "recent",
         "residual",
-        "scores",
         "proposal",
-        "previous",
         "correction",
-        "matches",
-        "labels",
+        "evidence",
     )
     for k in ("queue", "recent"):
         if k in data:
@@ -54,12 +51,8 @@ def bounded(phase, context, options, *, reserve=0, memory_reserve=0):
             data["recent"].pop(0)
         elif len(data.get("queue", [])) > 1:
             data["queue"].pop()
-        elif "largest" in data:
-            del data["largest"]
         elif "sites" in data:
             del data["sites"]
-        elif "previous" in data:
-            del data["previous"]
         elif "correction" in data:
             del data["correction"]
         else:

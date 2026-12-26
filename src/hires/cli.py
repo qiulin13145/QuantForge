@@ -2,9 +2,11 @@
 
 import argparse
 
+from _mxcore.io import tokens
+
 from .checkpoint import load_checkpoint
 from .data import prepare
-from .quantize import quantize, tokens
+from .quantize import quantize
 
 
 def main():
@@ -17,12 +19,6 @@ def main():
         cmd.add_argument("--model", required=True)
         cmd.add_argument("--output", required=True)
     build.add_argument("--calibration", required=True)
-    build.add_argument(
-        "--trial",
-        choices=["paper", "frozen"],
-        required=True,
-        help="Stage I diagonal trials: paper uses one-code A4 for full builds, frozen reproduces nearest A4 with FP16 intermediates",
-    )
     build.add_argument("--teacher-device", help="Optional teacher device such as cuda:1")
     build.add_argument(
         "--smoke", action="store_true", help="Allow reduced synthetic input dimensions"
@@ -48,7 +44,6 @@ def main():
             device=a.device,
             smoke=a.smoke,
             teacher_device=a.teacher_device,
-            trial=a.trial,
         )
         return
     if a.length < 1 or a.graph and (a.device != "cuda" or not a.optimized or a.length < 2):
