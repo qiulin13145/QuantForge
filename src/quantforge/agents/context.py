@@ -7,9 +7,7 @@ from .prompts import messages
 
 
 def bounded(phase, context, options, *, reserve=0, memory_reserve=0):
-    opts = options.get("proposer", {})
-    if phase == "code":
-        return messages(phase, context)
+    opts = options.get("coder" if phase == "code" else "proposer", {})
 
     def encode(x):
         return json.dumps(x, sort_keys=True, allow_nan=False)

@@ -5,43 +5,10 @@ from pathlib import Path
 
 import torch
 
+from _mxcore.io import model_load, pack, tokens
+
 from . import checkpoint, feedback, geometry, mx, one_code, recovery, runtime
 from .layers import first_calls, forward, mods
-
-
-def model_load(name):
-    from transformers import AutoModelForCausalLM
-
-    model = AutoModelForCausalLM.from_pretrained(
-        name, dtype=torch.bfloat16, attn_implementation="sdpa"
-    ).eval()
-    for layer in model.model.layers:
-        projections = mods(layer)
-        if any(p.in_features % 32 for p in projections.values()):
-            raise ValueError("All seven projection inputs must be Block-32 aligned")
-    return model
-
-
-def tokens(path):
-    obj = torch.load(path, weights_only=True, map_location="cpu")
-    ids = obj if isinstance(obj, torch.Tensor) else torch.cat([v.reshape(1, -1) for v in obj])
-    if ids.ndim != 2 or ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError("Expected an integer token matrix")
-    return ids.long()
-
-
-def pack(q, c, e):
-    if (
-        c.dtype != torch.uint8
-        or c.max() > 15
-        or e.min() < -127
-        or e.max() > 127
-        or not torch.isfinite(q).all()
-    ):
-        raise ValueError("Invalid quantized matrix")
-    packed = c[:, ::2] | (c[:, 1::2] << 4)
-    return {"packed": packed, "e8m0": (e + 127).byte()}
-
 
 ABLATIONS = (
     "no-interleave",
@@ -55,7 +22,7 @@ ABLATIONS = (
 )
 
 
-def projection(w, x, width, ablation=None, *, standalone=False, trial="frozen"):
+def projection(w, x, width, ablation=None, *, standalone=False, trial):
     if ablation != "no-interleave":
         w = geometry.reorder(w)
         x = geometry.reorder(x)
@@ -100,11 +67,11 @@ def quantize(
     ablation=None,
     tokenizer=True,
     fixed_geometry=False,
-    trial="frozen",
+    trial=None,
     report=None,
     teacher_device=None,
 ):
-    """Use the paper split by default. Reduced inputs require explicit smoke mode."""
+    """Select the diagonal search rule explicitly. Reduced inputs require explicit smoke mode."""
     if stage not in (1, 2, 3):
         raise ValueError("Unknown stage")
     if not smoke and tuple(ids.shape) != (128, 2048):
@@ -118,10 +85,9 @@ def quantize(
     if fixed_geometry and stage != 1:
         raise ValueError("Fixed geometry replay requires stage 1")
     standalone = stage == 1 and not fixed_geometry
-    if trial == "paper":
-        trial = "nearest" if standalone else "one-code"
-    if trial not in ("frozen", "nearest", "one-code"):
-        raise ValueError("Invalid trial")
+    rule = checkpoint.diagonal_rule(trial, stage, fixed_geometry)
+    if report is not None:
+        report.update(trial_request=trial, trial=rule)
     interleave = ablation != "no-interleave"
     torch.manual_seed(0)
     device = torch.device(device)
@@ -147,7 +113,7 @@ def quantize(
             for name, p in mods(layer).items():
                 x = raw.pop(name).to(device)
                 state = projection(
-                    p.weight, x, ids.shape[1], ablation, standalone=standalone, trial=trial
+                    p.weight, x, ids.shape[1], ablation, standalone=standalone, trial=rule
                 )
                 states[name] = state
                 export[name] = nearest_state(p.weight, state) if fixed_geometry else state
@@ -192,8 +158,12 @@ def quantize(
             rank,
             "smoke" if smoke else "hires",
             ablation,
-            trial=trial,
+            trial=rule,
+            trial_request=trial,
             fixed_geometry=fixed_geometry,
         )
         root.rename(output)
     return output
+
+
+__all__ = ["ABLATIONS", "model_load", "nearest_state", "pack", "projection", "quantize", "tokens"]

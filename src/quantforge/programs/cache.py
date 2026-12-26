@@ -4,18 +4,18 @@ from pathlib import Path
 
 import torch
 
-from hires.checkpoint import digest
+from _mxcore.io import digest
 
 from ..protocol import require
 from ..search.store import key, read, save
-from .tensor import TERMINAL, signature
+from .tensor import LAYER, signature
 
 
 class Snapshot:
     def __init__(self, spec, source):
         self.root = Path(spec["path"])
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        upstream = {k: v for k, v in signature(source).items() if k not in TERMINAL}
+        upstream = {k: v for k, v in signature(source).items() if k not in LAYER}
         self.identity = key([spec["identity"], upstream])
         self.meta = self.root / "manifest.json"
         self.info = read(self.meta) if self.meta.exists() else {}

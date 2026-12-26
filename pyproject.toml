@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantforge-search"
-version = "0.3.0"
+version = "0.4.0"
 readme = "README.md"
 description = "API-driven controlled program search and HiRes MXFP4 quantization"
 requires-python = ">=3.11"
@@ -23,6 +23,7 @@ hires = "hires.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["_mxcore*", "quantforge*", "hires*"]
 
 [tool.ruff]
 line-length=100

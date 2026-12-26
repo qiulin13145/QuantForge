@@ -1,7 +1,7 @@
 """Two frontiers, API research decisions and deterministic protocol enforcement."""
 
 from ..agents.context import bounded
-from ..programs.tensor import TERMINAL, baseline, parse, signature
+from ..programs.tensor import LAYER, baseline, parse, signature
 from ..protocol import RESPONSES, ContractError, gate_trigger, require, retain
 from .contracts import analysis, apply_edit, compile_packet, evidence, plan, preview, text
 from .evaluator import FailedEvaluation
@@ -69,7 +69,7 @@ def diagnostic(p, c=None):
     metric = p["metric"] if c else p["probe"]["metric"]
     ctx = {
         "site": p["site"],
-        "global_measure": metric in ("kl", "contrast_kl") or scope in TERMINAL,
+        "global_measure": metric == "kl" or scope in LAYER,
     }
     if c is not None:
         ctx.update(prefix=p["source"], arm=c.get("arm", "joint"))
@@ -132,16 +132,7 @@ class Search:
             source = baseline("rtn" if self.mode == "rtn" else "gptq")
             result, _ = self.eval.call("F", source, "baseline", cost=0)
             self.s["archive"]["0"] = {"source": source, "result": result}
-            question(
-                self.s,
-                0,
-                "Identify a falsifiable cause of projection reconstruction error.",
-                2,
-                "reconstruct",
-            )
-            question(
-                self.s, 0, "Which coordinates amplify strict activation error?", 1, "transform"
-            )
+            question(self.s, 0, "Which measurable error should be investigated first, and why?", 1)
             self.run.commit()
 
     def packet(self):

@@ -2,7 +2,6 @@
 FP32 auxiliaries are byte-shuffled and losslessly compressed. Rebuild Q^T Q on load.
 """
 
-import hashlib
 import json
 import zlib
 from pathlib import Path
@@ -10,19 +9,13 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
+from _mxcore.io import digest
+
 from . import mx
 from .layers import mods
 
 LEGACY = "hires-e2m1-e8m0-b32-v1"
 FORMAT = "hires-e2m1-e8m0-b32-v2"
-
-
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def compress(x):
@@ -101,7 +94,19 @@ def layer_name(i):
     return f"layer-{i:04d}.safetensors"
 
 
-def finish(model, root, stage, rank, recipe, ablation, *, trial="frozen", fixed_geometry=False):
+def diagonal_rule(request, stage, fixed_geometry=False):
+    if request == "paper":
+        return "nearest" if stage == 1 and not fixed_geometry else "one-code"
+    if request == "frozen":
+        return "frozen"
+    raise ValueError("Choose trial='paper' or trial='frozen' explicitly")
+
+
+def finish(
+    model, root, stage, rank, recipe, ablation, *, trial, trial_request, fixed_geometry=False
+):
+    if trial != diagonal_rule(trial_request, stage, fixed_geometry):
+        raise ValueError("Inconsistent diagonal rule")
     excluded = {id(p.weight) for layer in model.model.layers for p in mods(layer).values()}
     tensors = {
         k: v.detach().cpu().contiguous()
@@ -118,6 +123,7 @@ def finish(model, root, stage, rank, recipe, ablation, *, trial="frozen", fixed_
         "recipe": recipe,
         "ablation": ablation,
         "trial": trial,
+        "trial_request": trial_request,
         "fixed_geometry": fixed_geometry,
         "files": {p.name: digest(p) for p in root.iterdir() if p.is_file()},
     }
@@ -134,6 +140,10 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
     info = json.loads((root / "hires.json").read_text())
     if info["format"] not in (FORMAT, LEGACY):
         raise ValueError("Unknown checkpoint format")
+    if "trial_request" in info and info["trial"] != diagonal_rule(
+        info["trial_request"], info["stage"], info["fixed_geometry"]
+    ):
+        raise ValueError("Inconsistent checkpoint diagonal rule")
     required = {"config.json", "other.safetensors"}
     if not required.issubset(info["files"]):
         raise ValueError("Incomplete manifest")
@@ -219,3 +229,6 @@ def storage(root):
         "auxiliary_fraction": aux / base,
         "bundle_bytes": sum(p.stat().st_size for p in root.iterdir() if p.is_file()),
     }
+
+
+__all__ = ["compress", "digest", "expand", "load_checkpoint", "storage"]

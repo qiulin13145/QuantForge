@@ -6,29 +6,27 @@ Run in a resource-limited worker as even pure tensor expressions can exhaust mem
 """
 
 import ast
+import copy
 import operator
 from pathlib import Path
 
 from ..protocol import ContractError, require
 
+# Only the two operand functions are present in either seed. All extension
+# points are optional. No optimizer, loss, ordering or hidden state is preselected.
+REQUIRED = {"reconstruct": ["x", "w"], "activate": ["x", "state"]}
+LAYER = {
+    "collect": ["x", "y", "target", "i", "n"],
+    "layer": ["x", "y", "memory", "state", "i", "n"],
+    "slots": [],
+}
 SIGNATURES = {
+    **REQUIRED,
+    **LAYER,
     "transform": ["x", "w"],
-    "reconstruct": ["x", "w"],
     "statistics": ["x", "w", "q"],
-    "activate": ["x", "state"],
-    "calibrate": ["y", "target"],
-    "recover": ["y", "state"],
+    "schedule": [],
 }
-TERMINAL = {
-    "observe": ["r", "y", "target"],
-    "estimate": ["folds"],
-    "direction": ["r", "y", "scale"],
-    "contrast": ["teacher", "student", "a", "b"],
-    "solve_step": ["h", "g"],
-    "finalize": ["hidden", "a", "b", "step"],
-}
-SIGNATURES.update(TERMINAL)
-SIGNATURES["schedule"] = []
 OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -102,24 +100,82 @@ FUNCTIONS = [
     "total",
     "dot_last",
     "top_indices",
-    "minimax_box",
-    "stripe",
-    "paired_basis",
-    "rotate_bank",
-    "apply_basis",
-    "apply_inverse",
-    "balance",
-    "damp",
-    "unit_gram",
-    "ordered_feedback",
-    "coordinate_min",
+    "size",
+    "arange",
+    "index_select",
+    "scatter",
     "take_columns",
+    "expand",
+    "narrow",
+    "as_long",
+    "as_byte",
+    "as_short",
+    "svd",
+    "det",
+    "qr",
+    "sort",
+    "remainder",
+    "floor_divide",
+    "sin",
+    "cos",
+    "cumsum",
+    "equal",
 ]
 
 
 def baseline(name):
     require(name in ("gptq", "rtn"), "Unknown seed program")
     return Path(__file__).with_name(name + ".py").read_text()
+
+
+class Substitute(ast.NodeTransformer):
+    def __init__(self, name, index):
+        self.name, self.index = name, index
+
+    def visit_Name(self, node):
+        if node.id == self.name:
+            require(isinstance(node.ctx, ast.Load), "Loop index is immutable")
+            return ast.Constant(self.index)
+        return node
+
+
+def expand(body):
+    """Bound and unroll literal loops, keeping the original AST for source checks."""
+    out = []
+    for stmt in body:
+        if not isinstance(stmt, ast.For):
+            out.append(stmt)
+            continue
+        call = stmt.iter
+        require(
+            isinstance(stmt.target, ast.Name)
+            and not stmt.orelse
+            and isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "range"
+            and not call.keywords
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Constant)
+            and type(call.args[0].value) is int
+            and 1 <= call.args[0].value <= 64
+            and all(type(a) == ast.Assign for a in stmt.body),
+            "Use a flat assignment loop over range(1..64)",
+        )
+        index = stmt.target.id
+        require(
+            index not in FUNCTIONS
+            and all(
+                not isinstance(x, ast.Name) or x.id != index
+                for other in body
+                if other is not stmt and not isinstance(other, ast.For)
+                for x in ast.walk(other)
+            ),
+            "Use a fresh loop variable",
+        )
+        for i in range(call.args[0].value):
+            out.extend(Substitute(index, i).visit(copy.deepcopy(x)) for x in stmt.body)
+    require(sum(1 for a in out for _ in ast.walk(a)) <= 20000, "Unrolled program too large")
+    return out
 
 
 def parse(source):
@@ -152,8 +208,13 @@ def parse(source):
             [a.arg for a in f.args.args] == SIGNATURES[f.name], "Incorrect signature for " + f.name
         )
         names = set(SIGNATURES[f.name])
-        for i, stmt in enumerate(f.body):
-            last = i == len(f.body) - 1
+        body = expand(f.body)
+        require(
+            not any(isinstance(t, ast.For) and t.target.id in names for t in f.body),
+            "Loop variable shadows input",
+        )
+        for i, stmt in enumerate(body):
+            last = i == len(body) - 1
             require(
                 type(stmt) == (ast.Return if last else ast.Assign) and stmt.value is not None,
                 "Use assignments then one return",
@@ -205,18 +266,16 @@ def parse(source):
                 )
                 names.add(stmt.targets[0].id)
         # A nominal change in a dead assignment cannot satisfy an execution probe.
-        live = {n.id for n in ast.walk(f.body[-1].value) if isinstance(n, ast.Name)}
-        for assignment in reversed(f.body[:-1]):
+        live = {n.id for n in ast.walk(body[-1].value) if isinstance(n, ast.Name)}
+        for assignment in reversed(body[:-1]):
             symbol = assignment.targets[0].id
             require(symbol in live, "Dead assignment: " + symbol)
             live.remove(symbol)
             live.update(n.id for n in ast.walk(assignment.value) if isinstance(n, ast.Name))
         funcs[f.name] = f
-    present = set(funcs).intersection(TERMINAL)
-    require(not present or present == set(TERMINAL), "Provide all terminal functions together")
+    require(set(REQUIRED) <= funcs.keys(), "Missing operand function")
     require(
-        set(funcs) | set(TERMINAL) | {"schedule"} == set(SIGNATURES),
-        "Return all projection functions",
+        not set(funcs).intersection(LAYER) or "layer" in funcs, "Layer state requires a consumer"
     )
     return funcs
 
@@ -234,8 +293,14 @@ def changed(before, after):
 def primitives(width=2048):
     import torch
 
-    from hires import feedback, geometry, mx, one_code, recovery
-    from hires.feedback import gram
+    from _mxcore import mx
+
+    def gram(x):
+        h = torch.zeros((x.size(1), x.size(1)), device=x.device, dtype=torch.float32)
+        for chunk in x.split(8192):
+            y = chunk.float()
+            h.addmm_(y.T, y)
+        return h / len(x)
 
     def inverse_factor(h):
         u = torch.linalg.cholesky(torch.cholesky_inverse(torch.linalg.cholesky(h)), upper=True)
@@ -266,26 +331,9 @@ def primitives(width=2048):
         require(c.dtype == torch.uint8 and e.dtype == torch.int16, "Invalid MX operand types")
         return mx.decode_codes(c, e)
 
-    def paired_basis(x, w, power, shear):
-        require(0 < power <= 2 and shear in (0, 1), "Invalid basis parameters")
-        base = geometry.ms.build_transform(
-            x, w, mx.strict, w.device, chunk=width, power=power, with_g=bool(shear)
-        )
-        return base.t, base.ti
-
-    def rotate_bank(x, w, pair, count):
-        require(type(count) is int and 1 <= count <= 64, "Invalid rotation count")
-        return geometry.choose_basis(w, x, width, *pair, count)
-
-    def ordered_feedback(w, h, conditional, steps):
-        require(
-            type(steps) is int and 0 <= steps <= 16 and conditional in (0, 1), "Invalid refinement"
-        )
-        require(
-            h.shape == (w.size(1), w.size(1)) and w.dtype == h.dtype == torch.float32,
-            "Invalid matrix",
-        )
-        return feedback.pivot(w, h, "conditional" if conditional else "pivot", steps)
+    def arange(x, n):
+        require(type(n) is int and 0 < n <= 65536, "Invalid range")
+        return torch.arange(n, device=x.device)
 
     return {
         "fp32": lambda x: x.float(),
@@ -294,22 +342,26 @@ def primitives(width=2048):
         "total": lambda x: x.sum(dtype=torch.float64),
         "dot_last": lambda x, y: (x * y).sum(-1, keepdim=True),
         "top_indices": lambda x, k: x.topk(k, dim=-1).indices,
-        "minimax_box": lambda h, g: recovery.minimax(h, g)[0],
-        "stripe": lambda w: geometry.reorder(torch.arange(w.size(-1), device=w.device)),
+        "size": lambda x, d: x.size(d),
+        "arange": arange,
+        "index_select": torch.index_select,
+        "scatter": torch.scatter,
         "take_columns": lambda x, idx: x.index_select(-1, idx),
-        "paired_basis": paired_basis,
-        "rotate_bank": rotate_bank,
-        "apply_basis": lambda x, t: torch.cat(
-            [geometry.ms.apply_activation(v, t) for v in x.split(8192)]
-        ),
-        "apply_inverse": geometry.ms.apply_weight,
-        "balance": lambda w, x, rule=0: geometry.fit(w, x, ("frozen", "nearest", "one-code")[rule]),
-        "damp": feedback.metric,
-        "unit_gram": feedback.normalized_gram,
-        "ordered_feedback": ordered_feedback,
-        "coordinate_min": lambda x, g, k: one_code.select(
-            x, mx, {"G": g, "K": k}, "candidate", validate_finite=False
-        ),
+        "expand": lambda x, shape: x.expand(shape),
+        "narrow": torch.narrow,
+        "as_long": lambda x: x.long(),
+        "as_byte": lambda x: x.byte(),
+        "as_short": lambda x: x.short(),
+        "svd": lambda x: torch.linalg.svd(x, full_matrices=False),
+        "det": torch.linalg.det,
+        "qr": torch.linalg.qr,
+        "sort": torch.sort,
+        "remainder": torch.remainder,
+        "floor_divide": torch.floor_divide,
+        "sin": torch.sin,
+        "cos": torch.cos,
+        "cumsum": torch.cumsum,
+        "equal": torch.eq,
         "abs": torch.abs,
         "sqrt": torch.sqrt,
         "log": torch.log,
@@ -369,6 +421,7 @@ def primitives(width=2048):
 class Program:
     def __init__(self, source, width=2048):
         self.funcs = parse(source)
+        self.bodies = {k: expand(f.body) for k, f in self.funcs.items()}
         self.ops = primitives(width)
         self.width = width
         self.calls = {k: 0 for k in self.funcs}
@@ -434,7 +487,7 @@ class Program:
                 return self.ops[v.func.id](*args)
             raise ContractError("Invalid expression")
 
-        for stmt in self.funcs[name].body:
+        for stmt in self.bodies[name]:
             result = expr(stmt.value)
             if isinstance(stmt, ast.Return):
                 return result

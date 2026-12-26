@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from .agents.accounting import session
 from .agents.api import API, totals
 from .protocol import require
 from .search.engine import Search
@@ -83,7 +84,7 @@ def main():
     resolve = cmds.add_parser(
         "resolve", help="Close an interrupted evaluator as failed, keeping its charge"
     )
-    for c in (search, resolve, cmds.add_parser("audit")):
+    for c in (search, resolve, cmds.add_parser("audit"), cmds.add_parser("usage")):
         c.add_argument("--run", required=True)
     a = p.parse_args()
     if a.action == "evaluate":
@@ -107,6 +108,11 @@ def main():
         require("entry_failure" not in report, str(report))
         print(json.dumps(dict(report, reference=ref, smoke="smoke_limit" in cfg), indent=2))
         return
+    if a.action == "usage":
+        require(Path(a.run).is_dir(), "Unknown workspace")
+        with workspace(a.run) as root:
+            print(json.dumps(totals(root), indent=2))
+        return
     with workspace(a.run) as root:
         if a.action == "resolve":
             path = root / "state.json"
@@ -124,10 +130,11 @@ def main():
             return
         if a.action == "search":
             require(a.steps is None or a.steps > 0, "Use a positive step count")
-            cfg = configuration(a.config)
-            run = Run(root, cfg, identity(cfg))
-            best = Search(run, API(cfg["api"], root), Evaluator(run)).search(a.steps)
-            (root / "best.py").write_text(best["source"])
+            with session(root):
+                cfg = configuration(a.config)
+                run = Run(root, cfg, identity(cfg))
+                best = Search(run, API(cfg["api"], root), Evaluator(run)).search(a.steps)
+                (root / "best.py").write_text(best["source"])
         print(json.dumps(audit(root), indent=2))
 
 

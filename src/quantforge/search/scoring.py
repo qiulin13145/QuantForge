@@ -6,8 +6,8 @@ from pathlib import Path
 
 import torch
 
-from hires.data import C4, WIKI
-from hires.quantize import tokens
+from _mxcore.data import C4, WIKI
+from _mxcore.io import tokens
 
 TASKS = ("wikitext2", "c4", "arc_challenge")
 COUNTS = (None, 64, 299)

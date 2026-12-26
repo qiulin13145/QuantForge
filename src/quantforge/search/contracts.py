@@ -5,7 +5,7 @@ import math
 import operator
 from itertools import combinations
 
-from ..programs.tensor import SIGNATURES, TERMINAL, changed, parse
+from ..programs.tensor import LAYER, SIGNATURES, changed, parse
 from ..protocol import require
 from .controls import validate_and_select
 
@@ -13,16 +13,12 @@ METRICS = (
     "mse",
     "weight_mse",
     "activation_mse",
-    "recovery_norm",
     "ridge",
-    "diagonal_nearest_increase",
-    "diagonal_one_increase",
     "inverse_error",
     "max_block_increase",
     "block_violations",
     "code_changes",
     "kl",
-    "contrast_kl",
 )
 COMPARATORS = {"lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
 
@@ -59,8 +55,8 @@ def apply_edit(parent, specification, target):
         funcs[node.name] = node
     out = "\n\n".join(ast.unparse(f) for f in funcs.values()) + "\n"
     edits = changed(parent, out)
-    helper = {"activate": "statistics", "recover": "calibrate"}.get(target)
-    allowed = set(TERMINAL) if target in TERMINAL else {target, helper}
+    helper = {"activate": "statistics"}.get(target)
+    allowed = set(LAYER) if target in LAYER else {target, helper}
     require(
         target in edits and edits <= allowed,
         "Witness must change its target and only permitted helpers",
@@ -130,10 +126,15 @@ def plan(p, residual):
         and site["projection"] in {x + "_proj" for x in ("q", "k", "v", "o", "gate", "up", "down")},
         "Invalid site",
     )
-    if p["scope"] in ("calibrate", "recover"):
+    if p["scope"] in LAYER:
         require(
-            site["projection"] in ("o_proj", "down_proj"),
-            "Recovery only runs on output projections",
+            p["metric"] == "kl" and probe["metric"] == "kl",
+            "Measure decoder hook edits on global KL",
+        )
+    if p["scope"] == "schedule":
+        require(
+            site["projection"] in ("gate_proj", "up_proj", "down_proj"),
+            "Schedule affects only MLP inputs",
         )
     predicate(probe)
     require(
@@ -179,15 +180,12 @@ def plan(p, residual):
             "Unknown condition fields",
         )
         if c["kind"] == "control":
-            if c["scope"] in TERMINAL:
+            if c["scope"] in LAYER:
+                require(p["metric"] == "kl", "Measure decoder hook edits on global KL")
+            if c["scope"] == "schedule":
                 require(
-                    p["metric"] in ("kl", "contrast_kl"),
-                    "Use a global metric for terminal controls",
-                )
-            if c["scope"] in ("calibrate", "recover"):
-                require(
-                    site["projection"] in ("o_proj", "down_proj"),
-                    "Control cannot execute at this projection",
+                    site["projection"] in ("gate_proj", "up_proj", "down_proj"),
+                    "Schedule affects only MLP inputs",
                 )
             if "arm" in c:
                 require(
@@ -230,8 +228,8 @@ def compile_packet(proposal, code, parent, residual, cached=None):
     plan(proposal, residual)
     edits = changed(parent, code["source"])
     target = proposal["scope"]
-    helper = {"activate": "statistics", "recover": "calibrate"}.get(target)
-    allowed = set(TERMINAL) if target in TERMINAL else {target, helper}
+    helper = {"activate": "statistics"}.get(target)
+    allowed = set(LAYER) if target in LAYER else {target, helper}
     if proposal.get("revisit"):
         require(not edits, "Revisit must use unchanged parent")
     else:
@@ -239,8 +237,8 @@ def compile_packet(proposal, code, parent, residual, cached=None):
             target in edits and edits <= allowed, "Change only registered scope and paired helpers"
         )
         bind(code["source"], edits, proposal["probe"]["witness"], target)
-    if target in TERMINAL:
-        require("finalize" in parse(code["source"]), "Missing optional terminal group")
+    if target in LAYER:
+        require("layer" in parse(code["source"]), "Missing decoder hook")
     controls = code["controls"]
     require(
         set(controls)
@@ -302,7 +300,7 @@ def evidence(packet, results, parent, probe_result):
     probe = packet["probe"]
     value = probe_result["metrics"].get(probe["metric"])
     ok = (
-        value is not None
+        number(value)
         and probe_result["calls"].get(packet["scope"], 0) > 0
         and COMPARATORS[probe["op"]](value, probe["bound"])
     )
@@ -315,7 +313,9 @@ def evidence(packet, results, parent, probe_result):
         delta = value - parent["metrics"][metric]
         return "same" if abs(delta) <= packet["tolerance"] else ("lower" if delta < 0 else "higher")
 
-    if metric not in parent["metrics"] or any(metric not in results[k]["metrics"] for k in keys):
+    if not number(parent["metrics"].get(metric)) or any(
+        not number(results[k]["metrics"].get(metric)) for k in keys
+    ):
         return {"allowed": ["UNSAFE"], "probe_pass": False, "failure": "Unobserved metric"}
     labels = {k: label(results[k]["metrics"][metric]) for k in keys}
     predictions = {c["id"]: c["predictions"] for c in packet["conditions"]}
@@ -324,7 +324,11 @@ def evidence(packet, results, parent, probe_result):
         for e in packet["explanations"]
         if all(predictions[k][e["id"]] == v for k, v in labels.items())
     ]
-    supported = matches == [packet["explanations"][0]["id"]]
+    # The primary signature and identification by all selected controls
+    # are distinct. A useful primary can survive an inconclusive test.
+    focal = packet["explanations"][0]["id"]
+    signature = labels[keys[0]] == predictions[keys[0]][focal]
+    supported = matches == [focal]
     improved = primary["score"] < parent["score"]
     equivalent = (
         primary.get("behavior", primary["payload"]) == parent.get("behavior", parent["payload"])
@@ -337,16 +341,15 @@ def evidence(packet, results, parent, probe_result):
         allowed = ["NO_EFFECT"]
     elif supported:
         allowed = ["SUPPORTED" if improved else "MEDIATOR_ONLY"]
-    elif improved:
+    elif improved and not signature:
         allowed = ["TARGET_ONLY"]
-    elif matches:
-        allowed = ["MEDIATOR_ONLY"]
     else:
         allowed = ["UNRESOLVED"]
     return {
         "labels": labels,
         "matches": matches,
         "focal_match": supported,
+        "primary_signature": signature,
         "improved": improved,
         "equivalent": equivalent,
         "probe_pass": ok,
@@ -371,8 +374,13 @@ def analysis(a, allowed):
         and site["projection"] in {x + "_proj" for x in ("q", "k", "v", "o", "gate", "up", "down")},
         "Invalid successor site",
     )
-    if a["scope"] in ("calibrate", "recover"):
-        require(site["projection"] in ("o_proj", "down_proj"), "Invalid recovery site")
+    if a["scope"] in LAYER:
+        require(req["probe"]["metric"] == "kl", "Measure decoder hook edits on global KL")
+    if a["scope"] == "schedule":
+        require(
+            site["projection"] in ("gate_proj", "up_proj", "down_proj"),
+            "Schedule affects only MLP inputs",
+        )
     require(a["verdict"] in allowed, "Verdict conflicts with the registered observations")
     require(
         text(a["reason"]) and text(a["next"]) and a["scope"] in SIGNATURES,

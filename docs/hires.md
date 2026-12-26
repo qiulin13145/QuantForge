@@ -11,7 +11,7 @@ from hires import quantize, load_checkpoint
 from hires.quantize import tokens
 
 cal = tokens("data/Qwen3-8B/calib_c4_n128_l2048_s0.pt")
-bundle = quantize("models/Qwen3-8B", cal, "checkpoints/Qwen3-8B")
+bundle = quantize("models/Qwen3-8B", cal, "checkpoints/Qwen3-8B", trial="paper")
 model = load_checkpoint(bundle, device="cuda", optimized=True)
 ```
 
@@ -23,11 +23,22 @@ Use `--teacher-device cuda:1` to place the teacher's target extraction on anothe
 
 Eight deterministic sign patterns are compared per block. The identity wins ties. A change must improve both calibration folds. A bounded zero-sum log-scale vector balances eight groups of four coordinates. The paired inverse acts on weights. This keeps the pre-quantization operator invariant up to floating-point rounding.
 
-The default `--trial frozen` preserves the frozen recipe. Diagonal trials use nearest encoding and FP16 intermediate rounding for nonzero trial scales. Final Stage II uses one-code activation encoding. The optional `--trial paper` implements fixed-target BF16 diagonal trials with one-code re-encoding. These rules can select different diagonals. The checkpoint manifest records the rule. Use the same rule when comparing builds.
+### Choosing the diagonal trial rule
+
+The CLI and Python builder require an explicit choice. Both modes use the final one-code A4 rule in a full build. They differ **before** weight reconstruction, when selecting the diagonal scale.
+
+| Build choice | Scoring the full, half and identity trials | Resolved rule in `hires.json` |
+| --- | --- | --- |
+| `--trial paper` | Fixed pre-scale reference and one-code activation scoring for the full algorithm. Standalone Stage I uses nearest activations. | `one-code` or `nearest` |
+| `--trial frozen` | Nearest activations, FP16 intermediate rounding on the scaled trials and the corresponding per-trial target. | `frozen` |
+
+The archived seven-model evaluation implementation uses the **frozen** rule. The **paper** choice implements the one-code trial formula in the algorithm description. They can select different scales and produce different downstream weights. Scores measured with the former cannot be attributed to the latter without a new evaluation. This distinction concerns diagonal trials only.
+
+New checkpoints store both `trial_request` and the resolved `trial`. Loading checks consistency. Older checkpoints may lack the request field. For comparisons, record both fields, the stage and whether the geometry was fixed.
 
 ## Stage II · Discrete weights and one-code activations
 
-[The codec](../src/hires/mx.py) chooses a shared E8M0 exponent per 32 values. Nonzero blocks use the clipped integer `floor(log2(max(abs(x)))) - 2`. Zero blocks use −127. E2M1 magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6. Midpoint ties select the larger magnitude.
+[The codec](../src/_mxcore/mx.py) chooses a shared E8M0 exponent per 32 values. Nonzero blocks use the clipped integer `floor(log2(max(abs(x)))) - 2`. Zero blocks use −127. E2M1 magnitudes are 0, 0.5, 1, 1.5, 2, 3, 4 and 6. Midpoint ties select the larger magnitude.
 
 [Feedback](../src/hires/feedback.py) averages two ridge-regularized moments from ordinary and row-normalized activations. Conditional importance orders blocks and their coordinates. The inverse metric drives causal error propagation. Three refinement sweeps accept a simultaneous row update only when the full quadratic loss decreases.
 

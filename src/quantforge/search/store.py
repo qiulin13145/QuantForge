@@ -35,16 +35,17 @@ def identity(config):
     """Bind a run to code, exact local inputs and protocol. Ignore unrelated cache files."""
     import importlib.metadata as md
 
-    import hires
+    import _mxcore
     import quantforge
-    from hires.checkpoint import digest
-    from hires.data import C4, CALIBRATION, WIKI
+    from _mxcore.data import C4, CALIBRATION, WIKI
+    from _mxcore.io import digest
 
     files = {}
-    tokenizer = config.get("api", {}).get("proposer", {}).get("tokenizer")
-    if tokenizer:
-        files["proposer_tokenizer"] = digest(Path(tokenizer))
-    for module in (hires, quantforge):
+    for role in ("proposer", "coder"):
+        tokenizer = config.get("api", {}).get(role, {}).get("tokenizer")
+        if tokenizer:
+            files[role + "_tokenizer"] = digest(Path(tokenizer))
+    for module in (_mxcore, quantforge):
         root = Path(module.__file__).parent
         for f in sorted(root.rglob("*.py")):
             files[module.__name__ + "/" + str(f.relative_to(root))] = digest(f)

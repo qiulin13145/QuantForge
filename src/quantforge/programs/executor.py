@@ -4,8 +4,8 @@ import hashlib
 
 import torch
 
-from hires import geometry, mx
-from hires.layers import first_calls, forward, mods
+from _mxcore import mx
+from _mxcore.layers import first_calls, forward, mods
 
 from ..protocol import require
 from .tensor import Program
@@ -38,29 +38,6 @@ def compact(value, shapes):
     return value.contiguous().clone()
 
 
-def branch(program, y, target):
-    state = compact(program("calibrate", y, target), {(), (1,), (y.shape[1],), (1, y.shape[1])})
-
-    return recovery_hook(program, state), state
-
-
-def recovery_hook(program, state):
-    def apply(value):
-        flat = value.reshape(-1, value.size(-1)).float()
-        result = program.online("recover", (flat,), state)
-        require(
-            torch.is_tensor(result)
-            and result.shape == flat.shape
-            and bool(torch.isfinite(result).all()),
-            "Invalid recovery output",
-        )
-        out = result.reshape_as(value).to(value.dtype)
-        require(bool(torch.isfinite(out).all()), "Recovery overflows deployed dtype")
-        return out
-
-    return apply
-
-
 def tensors(state):
     if isinstance(state, tuple):
         return state
@@ -70,21 +47,11 @@ def tensors(state):
 def project(program, weight, x):
     """Return the installed W4 matrix and the matching input function, with no BF16 bypass."""
     w = weight.float()
-    t = program("transform", x.float(), w)
+    t = program("transform", x.float(), w) if "transform" in program.funcs else 0
     order = None
-    scale = inv = None
     if isinstance(t, tuple):
-        if len(t) == 4:
-            order, t, inv, log2 = t
-            require(
-                torch.is_tensor(t) and torch.is_tensor(inv),
-                "A scaled transform requires a matrix and its inverse",
-            )
-            require(log2.shape == (w.size(1) // 32, 8) and torch.isfinite(log2).all(), "Bad scale")
-            scale = log2.float().exp2().repeat_interleave(4, 1).flatten()
-            require(bool(torch.isfinite(scale).all() and (scale > 0).all()), "Invalid scale")
-        else:
-            order, t = t
+        require(len(t) == 2, "Return a permutation and a block matrix")
+        order, t = t
         require(
             torch.is_tensor(order)
             and order.dtype == torch.long
@@ -103,28 +70,15 @@ def project(program, weight, x):
             "Expected one transform per block",
         )
         t = t.float().clone(memory_format=torch.contiguous_format)
-        inv = torch.linalg.inv(t) if inv is None else inv.float()
+        inv = torch.linalg.inv(t)
         require(bool(torch.isfinite(inv).all()), "Nonfinite inverse")
         require(inv.shape == t.shape, "Wrong inverse shape")
         identity = torch.eye(32, device=x.device)
         residual = max(float((a @ b - identity).abs().max()) for a, b in ((t, inv), (inv, t)))
         require(residual <= 1e-4, "Inverse consistency failure")
         program.trace["inverse_error"] = residual
-        if scale is None:
-            z = program.ops["block_apply"](x, t).bfloat16().float()
-            w = program.ops["block_apply"](w, inv.mT)
-        else:
-            z0 = torch.cat([geometry.ms.apply_activation(u, t) for u in x.split(8192)])
-            w0 = geometry.ms.apply_weight(w, inv)
-            for rule, one in (("nearest", False), ("one", True)):
-                loss = geometry.trial_loss
-                # Independent sample, fixed pre-diagonal reference. Never reuse the A4 predicate.
-                sample = z0[: min(256, len(z0))]
-                delta = loss(w0, sample, log2, one) - loss(w0, sample, torch.zeros_like(log2), one)
-                program.trace["diagonal_" + rule + "_increase"] = float(delta.max())
-            z = torch.cat([(u.float() * scale).bfloat16() for u in z0.split(8192)])
-            w = w0.float() / scale
-            del w0, z0
+        z = program.ops["block_apply"](x, t).bfloat16().float()
+        w = program.ops["block_apply"](w, inv.mT)
     require(bool(torch.isfinite(w).all() and torch.isfinite(z).all()), "Nonfinite chart")
     q, c, e = program("reconstruct", z, w)
     require(
@@ -139,28 +93,26 @@ def project(program, weight, x):
     decoded = mx.decode_codes(c.unflatten(-1, (-1, 32)), e).reshape_as(w).bfloat16()
     require(torch.equal(q, decoded) and bool(torch.isfinite(decoded).all()), "Non-lattice W4")
     d = w.size(1)
-    state = compact(
-        program("statistics", z, w, decoded.float()), {(d,), (d // 32, 32), (d // 32, 32, 32)}
+    state = (
+        compact(
+            program("statistics", z, w, decoded.float()), {(d,), (d // 32, 32), (d // 32, 32, 32)}
+        )
+        if "statistics" in program.funcs
+        else 0
     )
 
-    encode = activation_hook(program, state, t, order, scale)
-    return decoded, encode, (w, z, c, e, t, order, *tensors(state), scale)
+    encode = activation_hook(program, state, t, order)
+    return decoded, encode, (w, z, c, e, t, order, *tensors(state))
 
 
-def activation_hook(program, state, t, order, scale):
+def activation_hook(program, state, t, order):
     def view(a):
         shape = a.shape
         a = a.reshape(-1, shape[-1])
         if order is not None:
             a = a.index_select(-1, order)
         if t is not None:
-            a = (
-                geometry.ms.apply_activation(a, t)
-                if scale is not None
-                else program.ops["block_apply"](a, t).bfloat16()
-            )
-            if scale is not None:
-                a = (a.float() * scale).bfloat16()
+            a = program.ops["block_apply"](a, t).bfloat16()
         return a.reshape(shape)
 
     def encode(a):
@@ -178,20 +130,11 @@ def activation_hook(program, state, t, order, scale):
         return clean.reshape(shape).bfloat16()
 
     encode.view = view
-    encode.operands = (state, t, order, scale)
+    encode.operands = (state, t, order)
     return encode
 
 
-def calibrate(program, w, x, q, encode, role):
-    if role not in ("o_proj", "down_proj"):
-        return None, 0
-    sample = x[:: max(1, len(x) // 2048)]
-    y = torch.nn.functional.linear(encode(sample).to(w.dtype), q.to(w.dtype))
-    target = torch.nn.functional.linear(sample.to(w.dtype), w)
-    return branch(program, y.float(), target.float())
-
-
-def measure(w, x, q, encode, v, restore, trace, arm="joint"):
+def measure(w, x, q, encode, v, trace, arm="joint"):
     """Same-layer inputs are captured after installing all preceding operations."""
 
     def mat(a, b):
@@ -206,7 +149,6 @@ def measure(w, x, q, encode, v, restore, trace, arm="joint"):
     if arm == "a_only":
         q = v
     out = mat(a, q)
-    recovered = restore(out) if restore else out
     nearest = mx.strict(z).float()
     # Sample token/block pairs, not 256 token means. Compare directly in FP64.
     n = z.numel() // 32
@@ -226,10 +168,9 @@ def measure(w, x, q, encode, v, restore, trace, arm="joint"):
 
     delta = loss(a) - loss(nearest)
     metrics = {
-        "mse": relative(recovered, ref),
+        "mse": relative(out, ref),
         "weight_mse": relative(q, v),
         "activation_mse": relative(a, z),
-        "recovery_norm": relative(recovered, out),
         "max_block_increase": float(delta.max()),
         "blocks": len(idx),
         "block_violations": int((delta > 1e-7).sum()),
@@ -241,7 +182,7 @@ def measure(w, x, q, encode, v, restore, trace, arm="joint"):
         for name in ("code_changes", "max_block_increase", "block_violations", "blocks"):
             metrics.pop(name)
     payload = hashlib.sha256()
-    for operand in (a, out, recovered):
+    for operand in (a, out):
         digest(payload, operand)
     metrics["sample_digest"] = payload.hexdigest()
     return metrics
@@ -249,8 +190,7 @@ def measure(w, x, q, encode, v, restore, trace, arm="joint"):
 
 def diagnostics(program, w, x, role="o_proj"):
     q, encode, parts = project(program, w, x)
-    restore, _ = calibrate(program, w, x, q, encode, role)
-    return measure(w, x[:256], q, encode, parts[0], restore, program.trace)
+    return measure(w, x[:256], q, encode, parts[0], program.trace)
 
 
 @torch.no_grad()
@@ -270,11 +210,11 @@ def install(
     global_measure=False,
 ):
     """F measures all installed sites. Local C/P use the primary prefix up to the requested site."""
-    from .terminal import check_distribution, install_terminal
+    from .evaluation import evaluate_layers
+    from .tensor import LAYER
 
     width = ids.size(1)
     program = Program(source, width)
-    terminal = "finalize" in program.funcs
     local = kind in ("C", "P") and not global_measure
     require(
         not global_measure or arm == "joint",
@@ -315,14 +255,11 @@ def install(
         if reuse:
             data = cache.get(i, device)
             for name, p in mods(layer).items():
-                packed, e, operands, aux = data.pop(name)
+                packed, e, operands = data.pop(name)
                 c = torch.stack((packed & 15, packed >> 4), -1).reshape(*e.shape, 32)
                 p.weight.copy_(mx.decode_codes(c, e.short() - 127).reshape_as(p.weight))
                 fn = activation_hook(program, *operands)
                 p.register_forward_pre_hook(lambda m, a, fn=fn: (fn(a[0]), *a[1:]))
-                if name in ("o_proj", "down_proj"):
-                    restore = recovery_hook(program, aux)
-                    p.register_forward_hook(lambda m, a, y, fn=restore: fn(y))
             layer.cpu()
             continue
         saved = {}
@@ -340,7 +277,6 @@ def install(
             before = fn.calls.copy()
             x = raw.pop(name).to(device)
             q, activate, parts = project(fn, p.weight, x)
-            restore, aux = calibrate(fn, p.weight, x, q, activate, name)
             if not local or key == target:
                 trace[key] = {k: v - before[k] for k, v in fn.calls.items() if v > before[k]}
                 if "schedule" in fn.funcs:
@@ -359,7 +295,6 @@ def install(
                     w=original,
                     v=transformed,
                     enc=activate,
-                    restore=restore,
                     info=recorded,
                     seen=counter,
                 ):
@@ -373,31 +308,22 @@ def install(
                         m.weight,
                         enc,
                         v.to(a.device),
-                        restore,
                         info,
                         arm if k == target else "joint",
                     )
                     trace[k]["activate"] = 1
-                    if restore:
-                        trace[k]["recover"] = 1
 
                 hooks.append(p.register_forward_pre_hook(sample, prepend=True))
                 del sample, original, transformed
             if cache:
-                from hires.layers import to_cpu
-                from hires.quantize import pack
+                from _mxcore.io import pack
+                from _mxcore.layers import to_cpu
 
                 encoded = pack(q, parts[2], parts[3])
-                saved[name] = to_cpu((encoded["packed"], encoded["e8m0"], activate.operands, aux))
-            for v in (*parts[2:], *tensors(aux)):
+                saved[name] = to_cpu((encoded["packed"], encoded["e8m0"], activate.operands))
+            for v in parts[2:]:
                 if v is not None:
                     digest(h, v)
-            if restore:
-
-                def correct(mod, args, output, fn=restore):
-                    return fn(output)
-
-                p.register_forward_hook(correct)
             p.weight.copy_(q)
 
             def pre(mod, args, fn=activate):
@@ -421,29 +347,14 @@ def install(
     h = hashlib.sha256(static.encode())
     if not local:
         model.to(device)
-    if terminal and not local:
-        require(teacher is not None, "Terminal programs require a calibration teacher")
-        beta, step, global_metrics = install_terminal(model, teacher(), ids, program, kind == "P")
-        digest(h, beta)
-        digest(h, step)
-        model.quantforge_terminal = (beta, step)
-        from .tensor import TERMINAL
-
-        for k, entry in profile.items():
-            entry.update(global_metrics)
-            trace[k].update({name: program.calls[name] for name in TERMINAL})
-    elif teacher is not None and not local and (kind == "F" or global_measure):
-        n = len(ids) // 4
-        from hires import recovery
-
-        model.cpu()
-        ref = teacher().to(device)
-        targets = [recovery.representation(ref, row).cpu() for row in ids[3 * n :]]
-        del ref
-        model.to(device)
-        summary = check_distribution(model, ids[3 * n :], targets, kind == "P")
-        for value in profile.values():
-            value.update(summary)
+    if not local and (
+        "layer" in program.funcs or (teacher is not None and (kind == "F" or global_measure))
+    ):
+        require(teacher is not None, "Global measurements require a teacher")
+        summary = evaluate_layers(model, teacher, ids, program, kind == "P")
+        for k in profile:
+            profile[k].update(summary)
+            trace[k].update({name: program.calls[name] for name in LAYER if name in program.funcs})
     for name in sorted(profile):
         h.update(profile[name]["sample_digest"].encode())
     if report is not None:

@@ -9,8 +9,8 @@ from pathlib import Path
 def run(request):
     import torch
 
-    from hires.data import CALIBRATION
-    from hires.quantize import model_load, tokens
+    from _mxcore.data import CALIBRATION
+    from _mxcore.io import model_load, tokens
     from quantforge.search.scoring import evaluate, fit
 
     from .programs.executor import install

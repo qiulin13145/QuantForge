@@ -4,11 +4,15 @@ import json
 import os
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
 from ..protocol import require
+from .accounting import append, reserve, totals
 from .context import bounded
+
+__all__ = ["API", "totals"]
 
 
 class API:
@@ -38,15 +42,24 @@ class API:
                 body[k] = opts[k]
         if opts.get("send_seed"):
             body["seed"] = seed
+        call = uuid4().hex
+        # The full transcript stays in the private workspace for new-run audits.
+        transcript = self.path.parent / "requests"
+        transcript.mkdir(exist_ok=True, mode=0o700)
+        (transcript / (call + ".json")).write_text(json.dumps(body, allow_nan=False))
         for attempt in range(3):
             usage = {
                 "role": role,
+                "call": call,
+                "id": uuid4().hex,
                 "phase": phase,
                 "attempt": attempt,
                 "model": opts["model"],
                 "seed": body.get("seed"),
                 "usage": None,
             }
+            reserve(self.path, self.settings, usage)
+            start = time.monotonic()
             try:
                 response = httpx.post(
                     url,
@@ -54,6 +67,7 @@ class API:
                     headers={"Authorization": "Bearer " + key},
                     timeout=self.settings.get("timeout", 300),
                 )
+                usage["seconds"] = time.monotonic() - start
                 usage.update(
                     status=response.status_code, request_id=response.headers.get("x-request-id")
                 )
@@ -76,6 +90,7 @@ class API:
                 IndexError,
                 TypeError,
             ) as error:
+                usage.setdefault("seconds", time.monotonic() - start)
                 usage["error"] = type(error).__name__
                 if isinstance(error, httpx.HTTPStatusError) and error.response.status_code not in (
                     408,
@@ -88,35 +103,7 @@ class API:
                     raise
                 if attempt == 2:
                     raise
-                time.sleep(2**attempt)
             finally:
-                with self.path.open("a") as f:
-                    print(json.dumps(usage), file=f, flush=True)
-                    os.fsync(f.fileno())
-
-
-def totals(folder):
-    report = {}
-    file = Path(folder) / "usage.jsonl"
-    if file.exists():
-        for line in file.read_text().splitlines():
-            x = json.loads(line)
-            t = report.setdefault(
-                x["role"],
-                {
-                    "attempts": 0,
-                    "unreported": 0,
-                    "input": 0,
-                    "output": 0,
-                    "cached": 0,
-                    "reasoning": 0,
-                },
-            )
-            u = x["usage"] or {}
-            t["attempts"] += 1
-            t["unreported"] += int("prompt_tokens" not in u or "completion_tokens" not in u)
-            t["input"] += u.get("prompt_tokens", 0)
-            t["output"] += u.get("completion_tokens", 0)
-            t["cached"] += (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-            t["reasoning"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
-    return report
+                usage.setdefault("seconds", time.monotonic() - start)
+                append(self.path, usage)
+            time.sleep(2**attempt)

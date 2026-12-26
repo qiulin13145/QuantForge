@@ -51,7 +51,7 @@ https://github.com/user-attachments/assets/5b11ed90-7b32-4e14-9cea-4be350586a56
 
 The larger activation offsets part of the weight error. HiRes applies this idea to a whole block. It keeps the shared exponent fixed and changes at most one of 32 activation codes when the change reduces the block's output error.
 
-**How can a search discover rules like this?** QuantForge starts from [bare GPTQ](src/quantforge/programs/gptq.py) and uses controlled experiments to decide what to change next.
+**How can a search discover rules like this?** This release supports new searches from [bare GPTQ](src/quantforge/programs/gptq.py) using controlled experiments. Its [editable operations](docs/search.md#editable-surface) are independent of the standalone quantizer.
 
 1. **Predict.** The [proposer](src/quantforge/agents/prompts.py) records competing explanations and predicts what each would produce before the code runs.
 2. **Test.** The [controller](src/quantforge/search/controls.py) finds the lowest-cost subset of proposed controls that distinguishes the explanations. It can reuse matching measurements.
@@ -89,7 +89,7 @@ quantforge audit --run runs/discovery
 quantforge evaluate --config configs/local.json --program runs/discovery/best.py
 ```
 
-Run the first command again without `--steps 1` to continue. Keep the run directory private. See the [search protocol](docs/search.md) for control selection, transfer checks, budgets and recovery.
+Run the first command again without `--steps 1` to continue. Keep the run directory private. It contains API requests and run data. Use `quantforge usage --run runs/discovery` to inspect [costs](docs/search.md#measuring-inference-cost). See the [search protocol](docs/search.md) for control selection, transfer checks, budgets and recovery.
 
 ### Quantize with HiRes
 
@@ -98,11 +98,13 @@ Use HiRes independently with a local Hugging Face model and a [calibration tenso
 ```bash
 hires quantize --model models/Qwen3-4B \
   --calibration data/Qwen3-4B/calib_c4_n128_l2048_s0.pt \
-  --output checkpoints/hires
+  --output checkpoints/hires --trial paper
 
 hires generate --checkpoint checkpoints/hires \
   --prompt "Explain quantization." --length 64
 ```
+
+Select a [diagonal trial rule](docs/hires.md#choosing-the-diagonal-trial-rule) explicitly. The example follows the one-code trial formula. Use `--trial frozen` for the archived evaluation recipe. These choices can produce different checkpoints.
 
 The default device is CUDA. Add `--device cpu` to both commands for the reference CPU path. With CUDA and Triton, add `--optimized` to `hires generate` for fused kernels or `--optimized --graph` for fixed-length CUDA Graph decoding.
 
