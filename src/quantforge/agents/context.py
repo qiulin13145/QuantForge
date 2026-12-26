@@ -57,5 +57,7 @@ def bounded(phase, context, options, *, reserve=0, memory_reserve=0):
             del data["sites"]
         elif "previous" in data:
             del data["previous"]
+        elif "correction" in data:
+            del data["correction"]
         else:
             require(False, "Required prompt or obligation exceeds the configured allowance")

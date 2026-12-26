@@ -79,8 +79,8 @@ def preview(parent, p):
 def bind(source, edits, specification, target):
     functions = parse(source)
     require(
-        {n: ast.dump(functions[n]) for n in edits if n in functions}
-        == witness(specification, target),
+        edits <= functions.keys()
+        and {n: ast.dump(functions[n]) for n in edits} == witness(specification, target),
         "Implementation differs from pre-registered formula",
     )
 
@@ -256,7 +256,7 @@ def compile_packet(proposal, code, parent, residual, cached=None):
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and type(node.value) is float:
                     node.value = 0.0
-            return ast.dump(tree)
+            return {node.name: ast.dump(node) for node in tree.body}
 
         if (
             target in LAYER

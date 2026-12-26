@@ -52,7 +52,12 @@ def at(result, site):
         return result
     name = f"{site['layer']}.{site['projection']}"
     require(name in result["profile"], "Site absent from measured profile")
-    return {**result, "metrics": result["profile"][name], "calls": result["invocations"][name]}
+    return {
+        **result,
+        "site": name,
+        "metrics": result["profile"][name],
+        "calls": result["invocations"][name],
+    }
 
 
 def brief(result):
@@ -211,18 +216,30 @@ class Search:
             packet = compile_packet(proposal, a, parent["source"], residual, cached)
             packet["registration"] = proposal
             if not getattr(self.api, "offline", False):
-                # Reserve room for the registered executable, observations and a correction.
-                inputs = {
-                    "proposal": proposal,
-                    "source": a["source"],
-                    "parent_source": parent["source"],
-                    "parent_result": brief(parent["result"]),
-                }
+                # Check *both* memory and total size before any paid evaluation.
+                # Cached controls may change the selected subset after registration.
+                options = self.cfg.get("api", {})
+                bounded(
+                    "code",
+                    {"proposal": proposal, "parent_source": parent["source"]},
+                    options,
+                    reserve=1024,
+                    memory_reserve=1024,
+                )
+                conditions = packet["certificate"]["conditions"]
                 bounded(
                     "analyze",
-                    inputs,
-                    self.cfg.get("api", {}),
-                    reserve=4200 + 2300 * len(packet["certificate"]["conditions"]),
+                    {
+                        "proposal": dict(proposal, selected=packet["selected"]),
+                        "source": a["source"],
+                        "parent_source": parent["source"],
+                        "parent_result": brief(at(parent["result"], proposal["site"])),
+                        "labels": {k: "higher" for k in conditions},
+                        "matches": [h["id"] for h in proposal["explanations"]],
+                    },
+                    options,
+                    reserve=4200 + 2300 * len(conditions),
+                    memory_reserve=1024,
                 )
             fresh = self.eval.handle("F", a["source"]) not in s["cache"]
             probe = int(

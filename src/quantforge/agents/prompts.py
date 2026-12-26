@@ -75,7 +75,7 @@ Prediction labels lower/same/higher compare the local metric to the parent's, wi
 Metric choices: mse (relative projection error), weight_mse, activation_mse, inverse_error, ridge (inverse_factor only), code_changes, block_violations, max_block_increase, kl (next-token divergence).
 The controlled local slice is fixed. Every control costs one call. Select the smallest subset that,
 together with primary, separates all explanation pairs. Break ties by sorted ID. Empty is valid.
-For transform probes, map_violations or max_map_increase compare the last map against identity
+For transform probes, map_violations or max_map_increase compare the entire map chain against identity at fixed grouping
 by re-encoding both operands on up to 256 blocks. Block violations and code changes diagnose A4 only.
 Probe must test a real observable using lt/le/gt/ge, with a finite absolute threshold.
 All inherited edits and structural edits (new functions, changes beyond floating constants,

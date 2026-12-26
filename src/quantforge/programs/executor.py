@@ -61,7 +61,7 @@ def chart(program, x, w, t):
 
 
 def trial_check(program, x, w, z, v):
-    """Compare the last map with its identity on a common block-output reference.
+    """Compare two coordinate systems on a common block-output reference.
     Re-encode both operands for both trials, independently of final GPTQ."""
     n = w.size(1) // 32
     ix = torch.linspace(0, n - 1, min(n, 256), device=w.device).long()
@@ -127,14 +127,20 @@ def project(program, weight, x, *, check_map=False):
         order = order.clone()
         x = x.index_select(-1, order)
         w = w.index_select(-1, order)
-    prefix = None
+    prefix, prefix_gap = None, 0.0
+    grouped_x, grouped_w = x, w
     if isinstance(t, tuple):
         prefix, t = t
-        x, w, prefix, _ = chart(program, x, w, prefix)
+        x, w, prefix, prefix_gap = chart(program, x, w, prefix)
     z, v, t, gap = chart(program, x, w, t)
-    program.trace["inverse_error"] = gap
+    program.trace["inverse_error"] = max(prefix_gap, gap)
     if check_map and "transform" in program.funcs:
-        program.trace.update(trial_check(program, x, w, z, v))
+        # The map probe covers the entire chain in a fixed grouping. In particular,
+        # appending an identity must never hide a harmful preceding operation.
+        program.trace.update(trial_check(program, grouped_x, grouped_w, z, v))
+        if prefix is not None and t is not None:
+            suffix = trial_check(program, x, w, z, v)
+            program.trace.update({"last_" + k: value for k, value in suffix.items()})
     w = v
     require(bool(torch.isfinite(w).all() and torch.isfinite(z).all()), "Nonfinite chart")
     q, c, e = program("reconstruct", z, w)
