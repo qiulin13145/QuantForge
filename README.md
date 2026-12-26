@@ -19,6 +19,7 @@
 
 <p align="center">
   <a href="https://arxiv.org/abs/2609.34680"><strong>Paper</strong></a> &nbsp;·&nbsp;
+  <a href="#video">Video</a> &nbsp;·&nbsp;
   <a href="#how-it-works">How it works</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#run-a-search">Run a search</a> &nbsp;·&nbsp;
@@ -27,13 +28,14 @@
 </p>
 
 <div align="center">
+<a name="video"></a>
 
 https://github.com/user-attachments/assets/5b11ed90-7b32-4e14-9cea-4be350586a56
 
 </div>
 
 <p align="center">
-  <em>QuantForge in 60 seconds</em> &nbsp;·&nbsp; <a href="https://github.com/user-attachments/assets/5b11ed90-7b32-4e14-9cea-4be350586a56">Watch in English</a> &nbsp;·&nbsp; 1080p
+  <em>QuantForge in 60 seconds</em> &nbsp;·&nbsp; English &nbsp;·&nbsp; 1080p
 </p>
 
 ## How it works
