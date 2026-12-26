@@ -4,14 +4,31 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantforge-search"
-version = "0.1.0"
-description = "Evidence-guided search for executable algorithms"
-requires-python = ">=3.10"
+version = "0.2.0"
+readme = "README.md"
+description = "API-driven controlled program search and HiRes MXFP4 quantization"
+requires-python = ">=3.11"
 license = {text = "MIT"}
-dependencies = []
+dependencies = [
+  "torch>=2.5,<3", "transformers>=4.57.1,<5", "safetensors>=0.5",
+  "accelerate>=1.1", "numpy>=1.26", "httpx>=0.27,<1", "pyarrow>=16"
+]
+
+[project.optional-dependencies]
+data = ["datasets>=3"]
+test = ["pytest>=8", "ruff>=0.11"]
 
 [project.scripts]
 quantforge = "quantforge.cli:main"
+hires = "hires.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length=100
+
+[tool.ruff.lint.per-file-ignores]
+# These two files are parsed by the tensor interpreter, never imported by the host.
+"src/quantforge/programs/gptq.py" = ["F821"]
+"src/quantforge/programs/rtn.py" = ["F821"]

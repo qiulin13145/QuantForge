@@ -7,3 +7,16 @@ build/
 dist/
 runs/
 .env
+.ruff_cache/
+*.jsonl
+*.log
+*.safetensors
+*.pt
+*.bin
+*.pem
+*.parquet
+*.tmp
+checkpoints/
+data/
+outputs/
+.DS_Store

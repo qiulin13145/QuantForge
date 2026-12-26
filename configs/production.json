@@ -1,0 +1,31 @@
+{
+  "mode": "production",
+  "seed": 0,
+  "budget": 253,
+  "rounds": 81,
+  "device": "cuda",
+  "layer": 0,
+  "projection": "q_proj",
+  "timeout": 14400,
+  "visible": {
+    "path": "models/Qwen3-4B",
+    "cache": "data/Qwen3-4B",
+    "tasks": "data/eval_tasks"
+  },
+  "transfer": {
+    "path": "models/Llama-3.1-8B",
+    "cache": "data/Llama-3.1-8B",
+    "tasks": "data/eval_tasks"
+  },
+  "api": {
+    "timeout": 600,
+    "proposer": {
+      "model_env": "QUANTFORGE_PROPOSER_MODEL",
+      "base_url_env": "QUANTFORGE_API_BASE"
+    },
+    "coder": {
+      "model_env": "QUANTFORGE_CODER_MODEL",
+      "base_url_env": "QUANTFORGE_API_BASE"
+    }
+  }
+}

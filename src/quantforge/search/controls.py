@@ -1,7 +1,7 @@
 """Select the minimum-cost conditions that distinguish competing explanations."""
 
-from itertools import combinations
 import math
+from itertools import combinations
 from typing import Any
 
 from ..protocol import Condition, ContractError
@@ -57,14 +57,10 @@ def validate_and_select(proposal: Any) -> list[Condition]:
         raise ContractError("exactly one primary is required")
     controls = [x for x in conditions if x["kind"] == "control"]
     if len(controls) > 16:
-        raise ContractError(
-            "at most 16 controls are supported by the exhaustive compiler"
-        )
+        raise ContractError("at most 16 controls are supported by the exhaustive compiler")
     pairs = list(combinations(ids, 2))
     unresolved = [
-        (a, b)
-        for a, b in pairs
-        if primaries[0]["predictions"][a] == primaries[0]["predictions"][b]
+        (a, b) for a, b in pairs if primaries[0]["predictions"][a] == primaries[0]["predictions"][b]
     ]
     # Exhaustive selection is bounded to sixteen proposed controls.
     choices = []
