@@ -27,7 +27,7 @@ def direction(s):
     return step
 
 
-def local(student, teacher, ids):
+def local(student, teacher, ids, policy=None):
     """Compare teacher and student branches on identical student hidden states."""
     dev = student.device
     buf = first_calls(student, ids, dev)
@@ -81,15 +81,17 @@ def local(student, teacher, ids):
                 tm = ref.post_feedforward_layernorm(tm)
                 capture["r"] = capture["a"][0] if capture["a"] else capture["k"]["hidden_states"]
                 capture["rm"] = capture["x"]
-            stat[0, j % 2] += stats(capture["r"], capture["y"], t)
-            stat[1, j % 2] += stats(capture["rm"], capture["ym"], tm)
+            measure = stats if policy is None else policy.observe
+            stat[0, j % 2] += measure(capture["r"], capture["y"], t)
+            stat[1, j % 2] += measure(capture["rm"], capture["ym"], tm)
             nxt.append(replace_hidden(a, kw, y.cpu().bfloat16()))
             capture.clear()
         for h in handles:
             h.remove()
         buf = nxt
         ref.cpu()
-        beta = torch.stack([direction(q) for q in stat])
+        estimator = direction if policy is None else policy.estimate
+        beta = torch.stack([estimator(q) for q in stat])
         profiles.append(beta)
         raw.append(stat.tolist())
     return torch.stack(profiles).float().cpu(), raw
@@ -106,7 +108,8 @@ def representation(model, x):
 
 
 class Accumulate:
-    def __init__(self, model, beta, step=None):
+    def __init__(self, model, beta, step=None, policy=None):
+        self.policy = policy
         dev = model.device
         self.tmp = {}
         self.hooks = []
@@ -129,9 +132,15 @@ class Accumulate:
 
         def record(m, a, y):
             y = y.float()
-            u = self.tmp.pop((i, j)).float() + y
-            scale = (u * y).sum(-1, keepdim=True) / (u * u).sum(-1, keepdim=True).clamp_min(1.0e-24)
-            p = self.beta[i, j] * (y - u * scale)
+            r = self.tmp.pop((i, j)).float()
+            if self.policy is None:
+                u = r + y
+                scale = (u * y).sum(-1, keepdim=True) / (u * u).sum(-1, keepdim=True).clamp_min(
+                    1.0e-24
+                )
+                p = self.beta[i, j] * (y - u * scale)
+            else:
+                p = self.policy.direction(r, y, self.beta[i, j])
             self.values[j] = (p if i == 0 else self.values[j].float() + p).bfloat16()
 
         self.hooks.extend(
@@ -143,6 +152,8 @@ class Accumulate:
         if self.step is not None:
             a, b = self.values
             self.values = [None, None]
+            if self.policy is not None:
+                return (self.policy.finalize(x, a, b, self.step), *args[1:])
             z = (x.float() + a.float() * self.step[0] + b.float() * self.step[1]).to(x.dtype)
             return (z, *args[1:])
         self.final = (x, *self.values)
@@ -211,10 +222,10 @@ def reduced(a, b, dirs):
     return (pick(a), pick(b), [pick(v) for v in dirs])
 
 
-def fit(m, t, ids, beta):
+def fit(m, t, ids, beta, policy=None):
     """Fit on sparse next-token positions. t holds the teacher's normalized states."""
     dev = m.device
-    cap = Accumulate(m, beta)
+    cap = Accumulate(m, beta, policy=policy)
     h = torch.zeros(2, 2, 2, dtype=torch.float64, device=dev)
     g = h.new_zeros(2, 2)
     kl = h.new_zeros(2)
@@ -232,7 +243,8 @@ def fit(m, t, ids, beta):
                 logits(m, ref[s]),
                 [jacobian(m, xx[s], v[s]) for v in (a, b)],
             )
-            for o, (y, z, u) in enumerate((rec, reduced(*rec))):
+            contrast = reduced(*rec) if policy is None else policy.contrast(*rec)
+            for o, (y, z, u) in enumerate((rec, contrast)):
                 p = y.log_softmax(-1)
                 q = z.log_softmax(-1)
                 kl[o] += (p.exp() * (p - q)).sum(dtype=torch.float64)
@@ -246,7 +258,12 @@ def fit(m, t, ids, beta):
     assert (kl > 0).all()
     h = (h + h.mT) * 0.5 / kl[:, None, None]
     g /= kl[:, None]
-    a, cost = minimax(h, g)
+    if policy is None:
+        a, cost = minimax(h, g)
+    else:
+        a = policy.solve_step(h, g)
+        v = a.to(g)
+        cost = g @ v + 0.5 * ((h @ v) @ v)
     return a, {
         "tokens": n,
         "step": a.tolist(),

@@ -1,76 +1,42 @@
 # QuantForge and HiRes
 
-**QuantForge** searches for quantization programs with a proposer, a coding agent and a deterministic controller. **HiRes** is a standalone post-training quantizer with geometric shaping, discrete weight and activation encoding, and structural recovery. Both use Block-32 MXFP4 W4A4 with BF16 KV cache.
+This repository contains two Python packages for Block-32 MXFP4 W4A4 quantization with BF16 KV cache.
 
-| Goal | Entry point | More detail |
-|---|---|---|
-| Run an API-driven search | `quantforge search` | [Search protocol](docs/search.md) · [Full prompts](src/quantforge/agents/prompts.py) |
-| Quantize and deploy a model | `hires quantize` | [HiRes implementation and inference](docs/hires.md) |
-| Evaluate or benchmark | `hires evaluate` · `hires benchmark` | [Inputs and metrics](docs/data.md) |
-| Check an installation | `python -m pytest -q` | [Tests](tests) |
+- [QuantForge](docs/search.md) runs a new API-driven search from [bare GPTQ](src/quantforge/programs/gptq.py). The [proposer and coder instructions](src/quantforge/agents/prompts.py), interpreter, controller, scoring and audit logic are included.
+- [HiRes](docs/hires.md) builds portable quantized checkpoints and runs inference. It includes the reference implementation, lossless metadata compression, grouped Triton kernels and CUDA Graph decoding.
 
-This release supports **new search runs**. Results depend on the model provider, search decisions and numerical environment. The publication describes the original experiments. The repository distributes code, configuration templates and tests. Users supply model weights, datasets and credentials.
-
-## Install
-
-Use Linux or macOS, Python 3.11 or 3.12, and a virtual environment. For CUDA, install a compatible PyTorch build before installing this package. The accelerated path targets NVIDIA A100 with PyTorch 2.9.1+cu126, Triton 3.5.1 and Transformers 4.57.1. Small CPU tests work without Triton.
+Use Python 3.11 or 3.12 on Linux or macOS. Install the PyTorch build appropriate for your hardware first. The optimized backend requires CUDA and Triton. The reference path also runs on CPU.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
-python -m pip install -e '.[test,data]'
-python -m pytest -q
+python -m pip install '.[data]'
 ```
 
-## Try HiRes locally
+## Quantize a local model
 
-This CPU example creates tiny random Llama models and synthetic input files. It exercises calibration, safe serialization, independent loading and generation without an API key. Its output has no benchmark interpretation.
+Use a local Hugging Face checkpoint and an integer calibration tensor of shape `[128, 2048]`. The [input guide](docs/data.md) covers optional preparation from local shards.
 
 ```bash
-python tests/make_smoke_config.py runs/tiny
-hires quantize --model runs/tiny/visible \
-  --calibration runs/tiny/visible/calib_c4_n128_l2048_s0.pt \
-  --output runs/tiny/compact --device cpu --smoke
-hires generate --checkpoint runs/tiny/compact \
-  --prompt answer --length 4 --device cpu
+hires quantize --model models/Qwen3-4B \
+  --calibration data/Qwen3-4B/calib_c4_n128_l2048_s0.pt \
+  --output checkpoints/hires
+hires generate --checkpoint checkpoints/hires --prompt "Explain quantization." --length 64
 ```
 
-## Quantize a pretrained model
+Add `--optimized` for fused CUDA inference. Add `--device cpu` to both commands for the CPU reference path. HiRes requires no API key.
 
-Prepare the [local data](docs/data.md) once per tokenizer. The full build uses 128 C4 training windows of length 2048 with seed 0. Use a new output directory.
+## Start a search
 
-```bash
-hires prepare --model models/Qwen3-8B --data data/raw --output data/Qwen3-8B
-hires quantize --model models/Qwen3-8B \
-  --calibration data/Qwen3-8B/calib_c4_n128_l2048_s0.pt \
-  --output checkpoints/Qwen3-8B
-hires generate --checkpoint checkpoints/Qwen3-8B --optimized \
-  --prompt 'Write a Python function that reverses a list.' --length 64
-```
-
-The exported directory contains the packed projections, tokenizer, model configuration, remaining BF16 parameters and lossless auxiliary data. Inference needs no external teacher or API. On A100 the reference and optimized paths decode the strict operands for BF16 linear operations. Timing measures this software implementation. See [inference and ablations](docs/hires.md).
-
-## Run QuantForge
-
-Use an API supporting Chat Completions with JSON-object responses. Supply `OPENAI_API_KEY` through the environment. Set `QUANTFORGE_PROPOSER_MODEL` and `QUANTFORGE_CODER_MODEL` to model identifiers served by your provider. Optionally set `QUANTFORGE_API_BASE` to its HTTPS API root including the version path. API requests can incur charges.
-
-To test the full controller with the synthetic fixture above and your own model provider, run one round.
-
-```bash
-quantforge search --config runs/tiny/config.json --run runs/tiny-search --steps 1
-quantforge audit --run runs/tiny-search
-```
-
-For model-scale search, prepare both token caches and ARC-Challenge. Edit the paths in [the configuration](configs/production.json) if needed. Run from the repository root.
+Copy [the configuration](configs/production.json), set local paths for both models and their [inputs](docs/data.md), and set `OPENAI_API_KEY`, `QUANTFORGE_PROPOSER_MODEL` and `QUANTFORGE_CODER_MODEL` in your environment. Set `QUANTFORGE_API_BASE` for a compatible endpoint. Check the provider's seed, JSON mode and reasoning-effort support before using the template. Search invokes the configured services and can incur charges.
 
 ```bash
 quantforge search --config configs/production.json --run runs/discovery --steps 1
 quantforge audit --run runs/discovery
-quantforge evaluate --config configs/production.json \
-  --program runs/discovery/best.py --suite fit3
+quantforge evaluate --config configs/production.json --program runs/discovery/best.py
 ```
 
-Repeat the search command without `--steps` to continue within the configured budgets. The exported program uses the [tensor interpreter](src/quantforge/programs/tensor.py). The search controller sends candidate code and visible metrics to the API. Hidden transfer measurements stay in the evaluator. Keep run directories private.
+Run the search command again without `--steps` to continue. Keep the workspace private. This release supplies executable methods for new runs. It contains no historical search trajectory or experiment outputs.
 
-[MIT license](LICENSE) · Model and data licenses apply separately.
+[MIT license](LICENSE). Model and dataset terms apply separately.

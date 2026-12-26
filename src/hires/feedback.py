@@ -70,7 +70,7 @@ def normalized_gram(z):
     return h.mul_(z.size(1) / len(z))
 
 
-def pivot(w, h, rule):
+def pivot(w, h, rule, steps=3):
     if rule == "fixed":
         return polish(w, h, causal(w, h))
     if rule == "conditional":
@@ -87,7 +87,7 @@ def pivot(w, h, rule):
     )[blocks].flatten()
     t = w[:, ix].contiguous()
     g = h[ix][:, ix].contiguous()
-    q, c, e = polish(t, g, causal(t, g))
+    q, c, e = polish(t, g, causal(t, g), steps=steps)
     ib = blocks.argsort()
     rev = ix.argsort()
     return q[:, rev], c[:, rev], e[:, ib]

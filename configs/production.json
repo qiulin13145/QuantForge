@@ -21,11 +21,15 @@
     "timeout": 600,
     "proposer": {
       "model_env": "QUANTFORGE_PROPOSER_MODEL",
-      "base_url_env": "QUANTFORGE_API_BASE"
+      "base_url_env": "QUANTFORGE_API_BASE",
+      "send_seed": true,
+      "reasoning_effort": "xhigh"
     },
     "coder": {
       "model_env": "QUANTFORGE_CODER_MODEL",
-      "base_url_env": "QUANTFORGE_API_BASE"
+      "base_url_env": "QUANTFORGE_API_BASE",
+      "send_seed": true,
+      "reasoning_effort": "high"
     }
   }
 }

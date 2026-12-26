@@ -1,17 +1,16 @@
 """Unrounded held-out metrics. BF16 references must use the identical data and tokenizer."""
 
 import math
-import re
 import statistics
 from pathlib import Path
 
 import torch
 
-from .data import C4, WIKI
-from .quantize import tokens
+from hires.data import C4, WIKI
+from hires.quantize import tokens
 
-TASKS = ("wikitext2", "c4", "arc_challenge", "arc_easy", "hellaswag", "piqa", "winogrande")
-COUNTS = (None, 64, 299, 2376, 10042, 1838, 1267)
+TASKS = ("wikitext2", "c4", "arc_challenge")
+COUNTS = (None, 64, 299)
 
 
 def fit(values, baseline):
@@ -30,30 +29,8 @@ def requests(task, rows):
                 list(choices["text"]),
                 list(choices["label"]).index(str(row["answerKey"])),
             )
-        elif task == "hellaswag":
-            text = row["activity_label"] + ": " + row["ctx_a"] + " " + row["ctx_b"].capitalize()
-            yield (
-                _clean_hellaswag(text),
-                [_clean_hellaswag(v) for v in row["endings"]],
-                int(row["label"]),
-            )
-        elif task == "piqa":
-            yield (
-                "Question: " + row["goal"] + "\nAnswer:",
-                [row["sol1"], row["sol2"]],
-                int(row["label"]),
-            )
-        elif task == "winogrande":
-            a, b = row["sentence"].split("_", 1)
-            yield a, [row["option1"] + b, row["option2"] + b], int(row["answer"]) - 1
         else:
             raise ValueError(task)
-
-
-def _clean_hellaswag(text: str) -> str:
-    text = text.strip().replace(" [title]", ". ")
-    text = re.sub(r"\[.*?\]", "", text)
-    return text.replace("  ", " ")
 
 
 def _token_pair(tokenizer, context: str, choice: str):
@@ -105,10 +82,10 @@ def score_multiple_choice(model, tokenizer, requests, device, batch_size=8):
 
 
 @torch.inference_mode()
-def evaluate(model, tokenizer, cache, tasks=None, suite="fit7", limit=None):
+def evaluate(model, tokenizer, cache, tasks=None, suite="fit3", limit=None):
     cache = Path(cache)
     results = {}
-    for i, name in enumerate(TASKS[: {"fit3": 3, "fit7": 7, "wt2": 1}[suite]]):
+    for i, name in enumerate(TASKS[: {"fit3": 3, "wt2": 1}[suite]]):
         if i < 2:
             ids = tokens(cache / (WIKI if i == 0 else C4))
             if limit is None and (
@@ -130,10 +107,10 @@ def evaluate(model, tokenizer, cache, tasks=None, suite="fit7", limit=None):
             rows = pq.read_table(Path(tasks) / name / "validation.parquet").to_pylist()
             if limit is None and len(rows) != COUNTS[i]:
                 raise ValueError(f"Incomplete {name} split")
-            acc, norm = score_multiple_choice(
+            _, norm = score_multiple_choice(
                 model, tokenizer, list(requests(name, rows[:limit])), model.device
             )
-            results[name] = acc if name == "winogrande" else norm
+            results[name] = norm
     if not all(math.isfinite(x) for x in results.values()):
         raise ValueError("Nonfinite evaluation")
     return results

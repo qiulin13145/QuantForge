@@ -38,9 +38,9 @@ def validate_and_select(proposal: Any) -> list[Condition]:
             isinstance(cost, bool)
             or not isinstance(cost, (float, int))
             or not math.isfinite(cost)
-            or cost <= 0
+            or cost < 0
         ):
-            raise ContractError("condition costs must be finite and positive")
+            raise ContractError("condition costs must be finite and nonnegative")
         predictions = item.get("predictions")
         if (
             not isinstance(predictions, dict)

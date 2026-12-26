@@ -13,7 +13,8 @@ from safetensors.torch import load_file, save_file
 from . import mx
 from .layers import mods
 
-FORMAT = "hires-e2m1-e8m0-b32-v1"
+LEGACY = "hires-e2m1-e8m0-b32-v1"
+FORMAT = "hires-e2m1-e8m0-b32-v2"
 
 
 def digest(path):
@@ -100,7 +101,7 @@ def layer_name(i):
     return f"layer-{i:04d}.safetensors"
 
 
-def finish(model, root, stage, rank, recipe, ablation):
+def finish(model, root, stage, rank, recipe, ablation, *, trial="frozen", fixed_geometry=False):
     excluded = {id(p.weight) for layer in model.model.layers for p in mods(layer).values()}
     tensors = {
         k: v.detach().cpu().contiguous()
@@ -108,9 +109,7 @@ def finish(model, root, stage, rank, recipe, ablation):
         if id(v) not in excluded
     }
     if rank is not None:
-        tensors.update(
-            {"hires.beta": rank[0].cpu().contiguous(), "hires.step": rank[1].cpu().contiguous()}
-        )
+        tensors.update({"hires.beta_z": compress(rank[0]), "hires.step_z": compress(rank[1])})
     model.config.save_pretrained(root)
     save_file(tensors, str(root / "other.safetensors"))
     info = {
@@ -118,6 +117,8 @@ def finish(model, root, stage, rank, recipe, ablation):
         "stage": stage,
         "recipe": recipe,
         "ablation": ablation,
+        "trial": trial,
+        "fixed_geometry": fixed_geometry,
         "files": {p.name: digest(p) for p in root.iterdir() if p.is_file()},
     }
     (root / "hires.json").write_text(json.dumps(info, indent=2))
@@ -131,7 +132,7 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
 
     root = Path(root)
     info = json.loads((root / "hires.json").read_text())
-    if info["format"] != FORMAT:
+    if info["format"] not in (FORMAT, LEGACY):
         raise ValueError("Unknown checkpoint format")
     required = {"config.json", "other.safetensors"}
     if not required.issubset(info["files"]):
@@ -154,6 +155,11 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
     extra = load_file(str(root / "other.safetensors"))
     beta = extra.pop("hires.beta", None)
     step = extra.pop("hires.step", None)
+    if "hires.beta_z" in extra or "hires.step_z" in extra:
+        if beta is not None or step is not None:
+            raise ValueError("Duplicate terminal coefficients")
+        beta = expand(extra.pop("hires.beta_z"), (len(model.model.layers), 2))
+        step = expand(extra.pop("hires.step_z"), (2,))
     # Replace meta parameters layer by layer. Re-tie embeddings before moving to CUDA.
     _, unexpected = model.load_state_dict(extra, strict=False, assign=True)
     model.tie_weights()
@@ -182,3 +188,34 @@ def load_checkpoint(root, device="cuda", optimized=False, stage=None):
     if stage == 3:
         recover(model, beta, step, optimized)
     return model
+
+
+def storage(root):
+    """Count actual encoded payload bytes, independently of container and tokenizer files."""
+    root = Path(root)
+    fields = {}
+    for path in [*root.glob("layer-*.safetensors"), root / "other.safetensors"]:
+        with path.open("rb") as f:
+            size = int.from_bytes(f.read(8), "little")
+            if not 0 < size <= 100_000_000:
+                raise ValueError("Malformed SafeTensors header")
+            header = json.loads(f.read(size))
+        for name, item in header.items():
+            if name == "__metadata__":
+                continue
+            lo, hi = item["data_offsets"]
+            label = (
+                name.split(".")[-1]
+                if path.name != "other.safetensors"
+                else ("terminal" if name.startswith("hires.") else "other")
+            )
+            fields[label] = fields.get(label, 0) + hi - lo
+    base = sum(fields.get(k, 0) for k in ("packed", "e8m0", "other"))
+    aux = sum(fields.values()) - base
+    return {
+        "payload_bytes": fields,
+        "auxiliary_bytes": aux,
+        "base_bytes": base,
+        "auxiliary_fraction": aux / base,
+        "bundle_bytes": sum(p.stat().st_size for p in root.iterdir() if p.is_file()),
+    }

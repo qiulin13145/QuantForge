@@ -9,7 +9,7 @@ from .agents.api import API, totals
 from .protocol import require
 from .search.engine import Search
 from .search.evaluator import Evaluator
-from .search.store import Run, identity, key, read, save, workspace
+from .search.store import Run, commit, identity, key, read, validated, workspace
 
 
 def configuration(path, require_api=True):
@@ -53,77 +53,11 @@ def configuration(path, require_api=True):
 
 def audit(root):
     """Recheck local packet hashes, Eq. 12, gate decisions, lineage and charges."""
-    from .protocol import gate_trigger, retain
-    from .search.controls import validate_and_select
-    from .search.evaluator import execution_id
+    from .search.audit import replay
 
-    state = read(root / "state.json")
-    require(state["inflight"] is None, "Incomplete call")
-    counts = {}
-    ledger = state["ledger"]
-    entries = {}
-    for item in ledger:
-        require(item["status"] in ("done", "failed"), "Unresolved call")
-        expected = 0 if item["kind"] == "heldout" or item["packet"] == "baseline" else 1
-        require(item["cost"] == expected, "Bad evaluator charge")
-        require(
-            item["id"] not in entries and item["id"] in state["cache"],
-            "Missing or duplicate execution",
-        )
-        entries[item["id"]] = item
-        counts[item["kind"]] = counts.get(item["kind"], 0) + item["cost"]
-    require(sum(counts.values()) <= state["budget"], "Evaluator budget exceeded")
-    best = 0
-    admitted = {0}
-    for round_id, row in enumerate(state["history"], 1):
-        tag = row["packet"]
-        p = read(root / (tag + ".json"))
-        require(key(p) == tag and p["evaluator"] == state["identity"], "Changed packet")
-        require(
-            p["round"] == row["round"] == round_id
-            and p["parent"] == row["parent"]
-            and row["parent"] in admitted,
-            "Lineage error",
-        )
-        parent = state["archive"][str(p["parent"])]
-        require(key(parent["source"]) == p["parent_hash"], "Changed parent")
-        require(
-            [c["id"] for c in validate_and_select(p)] == p["certificate"]["conditions"],
-            "Changed control selection",
-        )
-        require(row["previous"] == best, "Wrong incumbent")
-        passed = False
-        promoted = False
-        gate = None
-        if row["verdict"] != "UNSAFE":
-            ident = execution_id(state["identity"], "F", p["source"])
-            measured = state["cache"][ident]
-            fresh = entries[ident]["packet"] == tag
-            score = measured["score"]
-            previous_score = parent["result"]["score"]
-            if gate_trigger(state["mode"], fresh, score, previous_score):
-                result = state["cache"][
-                    execution_id(state["identity"], "G", p["source"], parent["source"])
-                ]
-                gate = result.get("passed", "unavailable")
-            allowed = state["mode"] != "production" or (fresh and gate is True)
-            passed, promoted = retain(
-                score, previous_score, state["archive"][str(best)]["result"]["score"], allowed
-            )
-            if passed:
-                require(
-                    state["archive"][str(round_id)] == {"source": p["source"], "result": measured},
-                    "Archive mismatch",
-                )
-                admitted.add(round_id)
-            if promoted:
-                best = round_id
-        require(
-            (passed, promoted, gate, best)
-            == (row["accepted"], row["promoted"], row["gate"], row["best"]),
-            "Inconsistent gate or promotion",
-        )
-    require(best == state["best"], "Best program mismatch")
+    state = validated(root / "state.json")
+    counts = replay(root, state)
+    best = state["best"]
     return {
         "rounds": len(state["history"]),
         "calls": sum(counts.values()),
@@ -142,7 +76,7 @@ def main():
     )
     evaluate.add_argument("--program", required=True)
     evaluate.add_argument("--config", required=True)
-    evaluate.add_argument("--suite", choices=("fit3", "fit7", "wt2"), default="fit3")
+    evaluate.add_argument("--suite", choices=("fit3", "wt2"), default="fit3")
     search = cmds.add_parser("search")
     search.add_argument("--config", required=True)
     search.add_argument("--steps", type=int)
@@ -164,8 +98,7 @@ def main():
             "suite": a.suite,
             "device": cfg.get("device", "cuda"),
             "source": source,
-            "projection": cfg.get("projection", "q_proj"),
-            "layer": cfg.get("layer", 0),
+            "site": {"projection": cfg.get("projection", "q_proj"), "layer": cfg.get("layer", 0)},
             "smoke_limit": cfg.get("smoke_limit"),
         }
         timeout = cfg.get("timeout", 7200)
@@ -177,13 +110,18 @@ def main():
     with workspace(a.run) as root:
         if a.action == "resolve":
             path = root / "state.json"
-            s = read(path)
+            s = validated(path)
             require(s["inflight"] is not None, "No interrupted call")
             entry = s["ledger"][s["inflight"]]
+            if entry["cost"] == 0:
+                entry["id"] = key(["infrastructure", s["inflight"], entry["id"]])
             entry["status"] = "failed"
             s["cache"][entry["id"]] = {"failed": "Interrupted evaluator"}
+            entry["result_hash"] = key(s["cache"][entry["id"]])
             s["inflight"] = None
-            save(path, s)
+            commit(path, s)
+            print("Interrupted evaluation marked failed. Resume search to finish adjudication.")
+            return
         if a.action == "search":
             require(a.steps is None or a.steps > 0, "Use a positive step count")
             cfg = configuration(a.config)

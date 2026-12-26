@@ -10,11 +10,10 @@ def run(request):
     import torch
 
     from hires.data import CALIBRATION
-    from hires.evaluate import evaluate, fit
     from hires.quantize import model_load, tokens
+    from quantforge.search.scoring import evaluate, fit
 
-    from .programs.executor import diagnostics, install, local_slice
-    from .programs.tensor import Program
+    from .programs.executor import install
     from .protocol import require
 
     torch.manual_seed(0)
@@ -25,7 +24,7 @@ def run(request):
     ids = tokens(Path(spec["cache"]) / CALIBRATION)
     limit = request.get("smoke_limit")
     require(
-        (len(ids) >= 4 and len(ids) % 4 == 0 and ids.size(1) >= 8)
+        (len(ids) >= 8 and len(ids) % 4 == 0 and ids.size(1) >= 8)
         if limit
         else ids.shape == (128, 2048),
         "Invalid calibration dimensions",
@@ -46,17 +45,22 @@ def run(request):
         model.to(device)
         return score()
     with torch.inference_mode():
-        w, x = local_slice(
-            model,
-            ids,
-            device,
-            request.get("layer", 0),
-            request.get("projection", "q_proj"),
-            task == "P",
-        )
-        program = Program(request["source"])
+        result = {}
         try:
-            result = {"metrics": diagnostics(program, w, x), "calls": program.calls}
+            result["payload"] = install(
+                model,
+                ids,
+                request["source"],
+                device,
+                teacher=lambda: model_load(name),
+                site=request.get("site"),
+                kind=task,
+                prefix=request.get("prefix"),
+                arm=request.get("arm", "joint"),
+                global_measure=request.get("global_measure", False),
+                report=result,
+                snapshot=request.get("snapshot"),
+            )
         except torch.cuda.OutOfMemoryError:
             raise
         except (
@@ -70,9 +74,7 @@ def run(request):
             AssertionError,
         ) as exc:
             return {"entry_failure": type(exc).__name__, "reason": str(exc)[:400]}
-        del w, x
     if task not in ("C", "P"):
-        result["payload"] = install(model, ids, request["source"], device)
         result["values"] = score()
         result["score"] = (
             result["values"]["wikitext2"]

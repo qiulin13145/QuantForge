@@ -8,7 +8,7 @@ from pathlib import Path
 import httpx
 
 from ..protocol import require
-from .prompts import messages
+from .context import bounded
 
 
 class API:
@@ -30,7 +30,7 @@ class API:
         )
         body = {
             "model": opts["model"],
-            "messages": messages(phase, context),
+            "messages": bounded(phase, context, self.settings),
             "response_format": {"type": "json_object"},
         }
         for k in ("reasoning_effort", "temperature", "max_completion_tokens"):

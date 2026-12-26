@@ -19,6 +19,16 @@ SIGNATURES = {
     "calibrate": ["y", "target"],
     "recover": ["y", "state"],
 }
+TERMINAL = {
+    "observe": ["r", "y", "target"],
+    "estimate": ["folds"],
+    "direction": ["r", "y", "scale"],
+    "contrast": ["teacher", "student", "a", "b"],
+    "solve_step": ["h", "g"],
+    "finalize": ["hidden", "a", "b", "step"],
+}
+SIGNATURES.update(TERMINAL)
+SIGNATURES["schedule"] = []
 OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -86,6 +96,24 @@ FUNCTIONS = [
     "stack",
     "cat",
     "softmax",
+    "fp32",
+    "bf16",
+    "fp64",
+    "total",
+    "dot_last",
+    "top_indices",
+    "minimax_box",
+    "stripe",
+    "paired_basis",
+    "rotate_bank",
+    "apply_basis",
+    "apply_inverse",
+    "balance",
+    "damp",
+    "unit_gram",
+    "ordered_feedback",
+    "coordinate_min",
+    "take_columns",
 ]
 
 
@@ -184,7 +212,12 @@ def parse(source):
             live.remove(symbol)
             live.update(n.id for n in ast.walk(assignment.value) if isinstance(n, ast.Name))
         funcs[f.name] = f
-    require(funcs.keys() == SIGNATURES.keys(), "Return all declared functions")
+    present = set(funcs).intersection(TERMINAL)
+    require(not present or present == set(TERMINAL), "Provide all terminal functions together")
+    require(
+        set(funcs) | set(TERMINAL) | {"schedule"} == set(SIGNATURES),
+        "Return all projection functions",
+    )
     return funcs
 
 
@@ -195,13 +228,13 @@ def signature(source):
 
 def changed(before, after):
     a, b = signature(before), signature(after)
-    return {k for k in a if a[k] != b[k]}
+    return {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
 
 
-def primitives():
+def primitives(width=2048):
     import torch
 
-    from hires import mx
+    from hires import feedback, geometry, mx, one_code, recovery
     from hires.feedback import gram
 
     def inverse_factor(h):
@@ -233,7 +266,50 @@ def primitives():
         require(c.dtype == torch.uint8 and e.dtype == torch.int16, "Invalid MX operand types")
         return mx.decode_codes(c, e)
 
+    def paired_basis(x, w, power, shear):
+        require(0 < power <= 2 and shear in (0, 1), "Invalid basis parameters")
+        base = geometry.ms.build_transform(
+            x, w, mx.strict, w.device, chunk=width, power=power, with_g=bool(shear)
+        )
+        return base.t, base.ti
+
+    def rotate_bank(x, w, pair, count):
+        require(type(count) is int and 1 <= count <= 64, "Invalid rotation count")
+        return geometry.choose_basis(w, x, width, *pair, count)
+
+    def ordered_feedback(w, h, conditional, steps):
+        require(
+            type(steps) is int and 0 <= steps <= 16 and conditional in (0, 1), "Invalid refinement"
+        )
+        require(
+            h.shape == (w.size(1), w.size(1)) and w.dtype == h.dtype == torch.float32,
+            "Invalid matrix",
+        )
+        return feedback.pivot(w, h, "conditional" if conditional else "pivot", steps)
+
     return {
+        "fp32": lambda x: x.float(),
+        "bf16": lambda x: x.bfloat16(),
+        "fp64": lambda x: x.double(),
+        "total": lambda x: x.sum(dtype=torch.float64),
+        "dot_last": lambda x, y: (x * y).sum(-1, keepdim=True),
+        "top_indices": lambda x, k: x.topk(k, dim=-1).indices,
+        "minimax_box": lambda h, g: recovery.minimax(h, g)[0],
+        "stripe": lambda w: geometry.reorder(torch.arange(w.size(-1), device=w.device)),
+        "take_columns": lambda x, idx: x.index_select(-1, idx),
+        "paired_basis": paired_basis,
+        "rotate_bank": rotate_bank,
+        "apply_basis": lambda x, t: torch.cat(
+            [geometry.ms.apply_activation(v, t) for v in x.split(8192)]
+        ),
+        "apply_inverse": geometry.ms.apply_weight,
+        "balance": lambda w, x, rule=0: geometry.fit(w, x, ("frozen", "nearest", "one-code")[rule]),
+        "damp": feedback.metric,
+        "unit_gram": feedback.normalized_gram,
+        "ordered_feedback": ordered_feedback,
+        "coordinate_min": lambda x, g, k: one_code.select(
+            x, mx, {"G": g, "K": k}, "candidate", validate_finite=False
+        ),
         "abs": torch.abs,
         "sqrt": torch.sqrt,
         "log": torch.log,
@@ -291,10 +367,30 @@ def primitives():
 
 
 class Program:
-    def __init__(self, source):
+    def __init__(self, source, width=2048):
         self.funcs = parse(source)
-        self.ops = primitives()
-        self.calls = {k: 0 for k in SIGNATURES}
+        self.ops = primitives(width)
+        self.width = width
+        self.calls = {k: 0 for k in self.funcs}
+        self.trace = {}
+
+    def online(self, name, inputs, *params):
+        # Each interpreted invocation receives one token. No candidate-owned
+        # operation can reduce over the hidden time or batch axes.
+        import torch
+
+        def row(*rows):
+            result = self(name, *(v[None] for v in rows), *params)
+            require(
+                torch.is_tensor(result) and result.shape == (1, rows[0].shape[-1]),
+                "Per-token output shape",
+            )
+            return result[0]
+
+        shape = inputs[0].shape
+        flat = [v.reshape(-1, shape[-1]) for v in inputs]
+        out = torch.vmap(row, randomness="error", chunk_size=128)(*flat)
+        return out.reshape(shape)
 
     def __call__(self, name, *inputs):
         self.calls[name] += 1
@@ -324,7 +420,18 @@ class Program:
             if isinstance(v, ast.Compare):
                 return OPS[type(v.ops[0])](expr(v.left), expr(v.comparators[0]))
             if isinstance(v, ast.Call):
-                return self.ops[v.func.id](*map(expr, v.args))
+                args = tuple(map(expr, v.args))
+                if (
+                    v.func.id == "inverse_factor"
+                    and name == "reconstruct"
+                    and "ridge" not in self.trace
+                ):
+                    h = self.ops["gram"](inputs[0])
+                    delta = args[0] - h
+                    self.trace["ridge"] = float(
+                        delta.diagonal().mean() / h.diagonal().mean().clamp_min(1e-20)
+                    )
+                return self.ops[v.func.id](*args)
             raise ContractError("Invalid expression")
 
         for stmt in self.funcs[name].body:

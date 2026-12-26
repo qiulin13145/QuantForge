@@ -15,13 +15,15 @@ bundle = quantize("models/Qwen3-8B", cal, "checkpoints/Qwen3-8B")
 model = load_checkpoint(bundle, device="cuda", optimized=True)
 ```
 
-Use `CUDA_VISIBLE_DEVICES` to select a GPU. A model and its hooks stay on the device chosen at load time. Each instance is intended for one request stream at a time.
+Use `--teacher-device cuda:1` to place the teacher's target extraction on another visible GPU. Use `CUDA_VISIBLE_DEVICES` to select a GPU. A model and its hooks stay on the device chosen at load time. Each instance is intended for one request stream at a time.
 
 ## Stage I · Geometry
 
 [Geometry](../src/hires/geometry.py) applies a fixed interleave before grouping channels. [Block algebra](../src/hires/algebra.py) constructs a determinant-normalized SPD reference from activation and inverse weight statistics. The reference uses power 0.75. [The shear solver](../src/hires/shear.py) fits paired symmetric and antisymmetric perturbations under two calibration folds and normalizes the determinant.
 
 Eight deterministic sign patterns are compared per block. The identity wins ties. A change must improve both calibration folds. A bounded zero-sum log-scale vector balances eight groups of four coordinates. The paired inverse acts on weights. This keeps the pre-quantization operator invariant up to floating-point rounding.
+
+The default `--trial frozen` preserves the frozen recipe. Diagonal trials use nearest encoding and FP16 intermediate rounding for nonzero trial scales. Final Stage II uses one-code activation encoding. The optional `--trial paper` implements fixed-target BF16 diagonal trials with one-code re-encoding. These rules can select different diagonals. The checkpoint manifest records the rule. Use the same rule when comparing builds.
 
 ## Stage II · Discrete weights and one-code activations
 
@@ -37,17 +39,6 @@ Eight deterministic sign patterns are compared per block. The identity wins ties
 
 The solver minimizes the larger of two normalized quadratic changes for full-vocabulary and teacher Top-2 KL. It evaluates both endpoints, zero, and 48 bisection candidates within the coefficient box. A boundary solution is valid. The final windows never select coefficients.
 
-## Ablations
-
-| Invocation | Effect |
-|---|---|
-| `hires quantize ... --stage 1` | Replay the same geometry with nearest weights and activations. The calibration prefix still uses the standard reconstruction to hold subsequent charts fixed. |
-| `hires quantize ... --stage 2` | Stop after compensated W4 and one-code A4 |
-| `hires quantize ... --stage 3` | Full HiRes, the default |
-| `hires evaluate --checkpoint ... --stage 2` | Bypass terminal recovery on a full bundle without rebuilding weights |
-
-For a single intervention use `hires quantize ... --ablation NAME` on a new output directory. Stage I options are `no-interleave`, `no-shear` and `no-diagonal`. Stage II options are `gptq`, `nearest` (nearest activation) and `sensitivity` (zero cross term). Stage III options are `attention-only` and `mlp-only`. The single-direction variants re-solve the restricted minimax problem.
-
 ## Storage and execution
 
 [Checkpoint I/O](../src/hires/checkpoint.py) stores two E2M1 codes per byte and one biased exponent per block. Each layer is a SafeTensors file. Byte-plane shuffling and lossless compression preserve FP32 auxiliary tensors. The loader reconstructs `G` from decoded W4, checks file digests and restores tied embeddings. Keep the manifest and the full directory together.
@@ -56,11 +47,4 @@ For a single intervention use `hires quantize ... --ablation NAME` on a new outp
 
 [Segmented replay](../src/hires/graph.py) captures fixed-shape operations and executes variable-length SDPA on growing BF16 keys and values. Capture temporarily intercepts the Transformers SDPA dispatcher. Use an isolated process, a single unpadded prompt, full-context attention and greedy fixed-length decoding. Ordinary generation supports EOS stopping. Graph generation returns the requested token count.
 
-```bash
-hires benchmark --checkpoint checkpoints/Qwen3-8B --optimized \
-  --tokens data/Qwen3-8B/eval_wikitext2_l2048_n0.pt --length 128 --repeats 3
-hires benchmark --model models/Qwen3-8B \
-  --tokens data/Qwen3-8B/eval_wikitext2_l2048_n0.pt --length 128 --repeats 3
-```
-
-The benchmark checks graph outputs against eager execution before timing. It reports steady-state milliseconds per additional token, full forward latency with all logits, peak allocated decode memory and bundle bytes for a checkpoint. Packed storage and runtime memory are different quantities. A100 matrix multiplications consume decoded BF16 operands. No native FP4 throughput is claimed.
+Use `hires generate --checkpoint PATH --prompt TEXT --optimized --graph --length 128` for graph decoding. CUDA Graph replay assumes a single unpadded prompt and fixed generation count. The ordinary path honors EOS.

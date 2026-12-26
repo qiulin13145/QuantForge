@@ -24,7 +24,7 @@ def windows(rows, tokenizer, count, seed):
     raise ValueError("Not enough long C4 documents")
 
 
-def prepare(model, root, output):
+def prepare(model, root, output, calibration_seed=0):
     import pyarrow.parquet as pq
     from datasets import load_dataset
     from transformers import AutoTokenizer
@@ -34,7 +34,12 @@ def prepare(model, root, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     for file, seed, n, dest in [
-        ("c4-train.00000-of-01024.json.gz", 0, 128, CALIBRATION),
+        (
+            "c4-train.00000-of-01024.json.gz",
+            calibration_seed,
+            128,
+            f"calib_c4_n128_l2048_s{calibration_seed}.pt",
+        ),
         ("c4-validation.00000-of-00008.json.gz", 42, 64, C4),
     ]:
         rows = load_dataset("json", data_files=str(root / file), split="train")

@@ -41,6 +41,9 @@ def identity(config):
     from hires.data import C4, CALIBRATION, WIKI
 
     files = {}
+    tokenizer = config.get("api", {}).get("proposer", {}).get("tokenizer")
+    if tokenizer:
+        files["proposer_tokenizer"] = digest(Path(tokenizer))
     for module in (hires, quantforge):
         root = Path(module.__file__).parent
         for f in sorted(root.rglob("*.py")):
@@ -82,13 +85,23 @@ def workspace(folder):
         yield root
 
 
+def validated(path):
+    data = read(path)
+    require(data.pop("checksum", None) == key(data), "Run state checksum mismatch")
+    return data
+
+
+def commit(path, data):
+    save(path, dict(data, checksum=key(data)))
+
+
 class Run:
     def __init__(self, root, config, identity):
         self.root = root
         self.path = root / "state.json"
         self.config = config
         if self.path.exists():
-            self.state = read(self.path)
+            self.state = validated(self.path)
             require(
                 self.state["identity"] == identity,
                 "Evaluator, configuration or inputs changed. Use a fresh directory.",
@@ -96,6 +109,17 @@ class Run:
         else:
             self.state = {
                 "identity": identity,
+                "protocol": {
+                    k: config[k]
+                    for k in (
+                        "mode",
+                        "budget",
+                        "seed",
+                        "rounds",
+                        "smoke_limit",
+                    )
+                    if k in config
+                },
                 "mode": config["mode"],
                 "budget": config["budget"],
                 "smoke": "smoke_limit" in config,
@@ -112,7 +136,7 @@ class Run:
             self.commit()
 
     def commit(self):
-        save(self.path, self.state)
+        commit(self.path, self.state)
 
     def freeze(self, packet):
         path = self.root / (key(packet) + ".json")
@@ -140,7 +164,9 @@ class Run:
     def finish(self, result, status="done"):
         index = self.state["inflight"]
         entry = self.state["ledger"][index]
-        entry.update(status=status)
+        if status == "failed" and entry["cost"] == 0:
+            entry["id"] = key(["infrastructure", index, entry["id"]])
+        entry.update(status=status, result_hash=key(result))
         self.state["cache"][entry["id"]] = result
         self.state["inflight"] = None
         self.commit()
