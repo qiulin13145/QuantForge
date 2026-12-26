@@ -36,7 +36,7 @@ The **primary signature** means the observed primary label agrees with the focal
 | Gain with a missing primary signature or a full vector identifying only a rival | TARGET_ONLY | Repair the explanation |
 | Otherwise the focal mechanism remains unresolved | UNRESOLVED | Add a new discriminator |
 
-For example, suppose both accounts predict lower primary error. One predicts higher control error, the other lower. If primary error falls and control error stays unchanged, neither account explains the full observation. If instead both errors fall, the full vector identifies only the rival and a gain is target-only. In either case a strict Fit-3 gain can trigger a transfer comparison. The code can advance while the next design must add a different discriminator. No round identifiers enter the rule.
+For example, suppose both accounts predict lower primary error. One predicts higher control error, the other lower. If primary error falls and control error stays unchanged, neither account explains the full observation. If instead both errors fall, the full vector identifies only the rival and a gain is target-only. In either case a strict Fit-3 gain can trigger a transfer comparison. The required response differs. An unresolved result requires a new discriminator. A target-only result requires a revised explanation. No round identifiers enter the rule.
 
 ### Measurements and charges
 
