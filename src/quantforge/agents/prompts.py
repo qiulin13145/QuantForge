@@ -36,7 +36,8 @@ Optional stride() sets position stride with a rotating offset. Pair read with ou
 returning a [1,d] token before the final norm. Both sample and read return tensors of up to
 4096 entries. Define pool(values,i) over their stacked returns to produce the corresponding
 state (i=-1 for read, up to four scalars or vectors of length 1..64 or d). Use kl for all
-decoder extensions and introduce coordinated functions under layer scope.
+decoder extensions and introduce coordinated functions under layer scope. Decoder hooks run
+after projection calibration and cannot change downstream calibration inputs.
 Only functions you provide run. No other model data or prior algorithm library is accessible.
 Use positional calls, tuples, indexing without slices, numeric constants, + - * / @, powers
 0..4 and ordered comparisons. Assign simple names then return one expression. A flat loop
@@ -97,11 +98,12 @@ Provide an executable next edit consistent with the requested scope, site and ve
 parent (integer) routes an obligation to an existing accepted branch outside RTN mode.
 For layer, collect or slots use a kl probe. Priority is integer 0..3. Honor the supplied evidence constraints.
 SUPPORTED: focal signature separated alternatives and target improved, extend or compose.
-TARGET_ONLY: target improved but the primary observation missed the focal prediction. Repair the explanation.
+TARGET_ONLY: target improved, but the primary prediction failed or the full vector
+uniquely identified a rival. Repair the explanation.
 MEDIATOR_ONLY: the full focal signature matched without target improvement. Repair transfer.
 NO_EFFECT: equivalent to parent except in a diagnostic revisit. Retire that intervention.
 UNRESOLVED: no full focal match and not TARGET_ONLY. In particular a primary signature
-with inconclusive or conflicting controls is unresolved even with a gain. Add a new discriminator.
+with no matching full vector is unresolved even with a gain. Add a new discriminator.
 Probe failure, missing metric or failed execution always requires UNSAFE.
 A revisit is diagnostic and cannot yield a gain.
 Required edits must work on the retained parent and on the candidate if promoted. Choose a fresh edit.

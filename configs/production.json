@@ -21,6 +21,7 @@
     "timeout": 600,
     "proposer": {
       "model_env": "QUANTFORGE_PROPOSER_MODEL",
+      "tokenizer": "tokenizers/proposer.json",
       "base_url_env": "QUANTFORGE_API_BASE",
       "send_seed": true,
       "reasoning_effort": "xhigh"

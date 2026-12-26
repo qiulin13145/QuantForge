@@ -5,7 +5,7 @@ from ..programs.tensor import LAYER, baseline, parse, signature
 from ..protocol import RESPONSES, ContractError, gate_trigger, require, retain
 from .contracts import analysis, apply_edit, compile_packet, evidence, plan, preview, text
 from .evaluator import FailedEvaluation
-from .store import key
+from .store import canonical, key
 
 
 def question(
@@ -83,7 +83,9 @@ def diagnostic(p, c=None):
 
 def reopen(s, parent):
     measured = hotspots(s["archive"][str(parent)]["result"])
-    question(s, parent, "Identify a distinct cause of the measured residuals: " + str(measured), 1)
+    question(
+        s, parent, "Identify a distinct cause of the measured residuals: " + canonical(measured), 1
+    )
 
 
 class Search:
@@ -142,7 +144,7 @@ class Search:
 
     def packet(self):
         s = self.s
-        for k in list(s["archive"]):
+        for k in sorted(s["archive"], key=int):
             if self.mode == "rtn" and int(k) != s["best"]:
                 continue
             if not any(x["status"] == "open" and x["parent"] == int(k) for x in s["queue"]):
@@ -189,7 +191,7 @@ class Search:
             "parent_source": parent["source"],
             "parent_result": brief(parent["result"]),
             "largest": hotspots(parent["result"]),
-            "sites": list(parent["result"].get("profile", {})),
+            "sites": sorted(parent["result"].get("profile", {})),
             "remaining": self.cfg["budget"] - self.run.count(),
             "recent": prior,
             "objective": "wt2" if self.mode == "rtn" else "fit3",

@@ -17,6 +17,9 @@ def bounded(phase, context, options, *, reserve=0, memory_reserve=0):
         from tokenizers import Tokenizer
 
         tokenizer = Tokenizer.from_file(path)
+        # Count the entire serialized input even if inference defaults truncate it.
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
 
         def count(s):
             return len(tokenizer.encode(s, add_special_tokens=False).ids)

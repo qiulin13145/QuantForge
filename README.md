@@ -81,7 +81,7 @@ Copy the [production configuration](configs/production.json) to `configs/local.j
 | `QUANTFORGE_CODER_MODEL` | Model that implements the proposed edits |
 | `QUANTFORGE_API_BASE` | Optional endpoint override |
 
-Check JSON mode, seed and reasoning-effort support in your provider settings. **Search calls can incur API charges.** Start with one step, audit the decisions offline, then evaluate the exported program.
+Set `api.proposer.tokenizer` to a local tokenizer JSON matching the proposer. Removing this field uses a byte limit and changes the input budget. Check JSON mode, seed and reasoning-effort support in your provider settings. **Search calls can incur API charges.** Start with one step, audit the decisions offline, then evaluate the exported program.
 
 ```bash
 quantforge search --config configs/local.json --run runs/discovery --steps 1

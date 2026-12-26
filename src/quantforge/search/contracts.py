@@ -369,7 +369,10 @@ def evidence(packet, results, parent, probe_result):
         allowed = ["NO_EFFECT"]
     elif supported:
         allowed = ["SUPPORTED" if improved else "MEDIATOR_ONLY"]
-    elif improved and not signature:
+    elif improved and (not signature or len(matches) == 1):
+        # A unique rival explains the control vector even if its primary
+        # prediction coincides with the focal one. The gain survives, the
+        # focal explanation does not.
         allowed = ["TARGET_ONLY"]
     else:
         allowed = ["UNRESOLVED"]

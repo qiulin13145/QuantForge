@@ -38,6 +38,10 @@ def configuration(path, require_api=True):
     )
     for k in ("coder", "proposer") if require_api else ():
         opts = c["api"][k]
+        if opts.get("tokenizer"):
+            tokenizer = Path(opts["tokenizer"]).expanduser().resolve()
+            require(tokenizer.is_file(), f"Missing {k} tokenizer JSON: {tokenizer}")
+            opts["tokenizer"] = str(tokenizer)
         if "model_env" in opts:
             opts["model"] = os.environ.get(opts["model_env"])
         if "base_url_env" in opts:
